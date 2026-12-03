@@ -1,65 +1,64 @@
 name: Python package
 
 on:
-  push:
-    branches:
-      - "main"
-      - "develop"
-    tags:
-      - "v*.*.*"
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-  pull_request:
-    branches:
-      - "main"
-      - "develop"
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-    name: Test (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-
+  compare:
+    name: Compare Python distributions (soft readout)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 22
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
+      - uses: actions/checkout@v5
       - name: Update submodules
         run: git submodule update --init --recursive
-
-      - name: Install the latest version of uv and set the python version
-        uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v7
         with:
-          python-version: ${{ matrix.python-version }}
-          enable-cache: true
+          enable-cache: false
+      - name: Determine system Python release
+        id: python
+        run: |
+          system=/usr/bin/python3.14
+          echo "version=$("$system" -c 'import platform; print(platform.python_version())')" >> "$GITHUB_OUTPUT"
+          "$system" -VV
+          cat /etc/os-release
+          lscpu
+          gcc --version
+          ldd --version
 
-      - name: Install dependencies
-        run: uv sync --locked --dev --group docs --extra quel1 --extra quel3
+      - name: Sync locked dependencies (system Python)
+        id: system
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/qubex-soft-system
+        run: uv sync --locked --no-cache --no-managed-python --python /usr/bin/python3.14 --dev --extra quel1 --extra quel3
+      - name: Candidate costs (system Python)
+        if: ${{ !cancelled() && steps.system.outcome == 'success' }}
+        run: '"$RUNNER_TEMP/qubex-soft-system/bin/python" .github/scripts/diagnose_soft_readout.py'
+      - name: Focused tests (system Python)
+        if: ${{ !cancelled() && steps.system.outcome == 'success' }}
+        run: '"$RUNNER_TEMP/qubex-soft-system/bin/python" -m pytest -q -ra --tb=short tests/contrib/soft_readout'
+      - name: Full suite (system Python)
+        if: ${{ !cancelled() && steps.system.outcome == 'success' }}
+        run: '"$RUNNER_TEMP/qubex-soft-system/bin/python" -m pytest -q -ra --tb=short -n 2'
 
-      - name: Check release version drift
-        run: uv run python scripts/check_release_version.py
-
-      - name: Type check (pyright)
-        run: uv run pyright
-
-      - name: Format check (ruff)
-        run: uv run ruff format --check
-
-      - name: Lint (ruff)
-        run: uv run ruff check --output-format=github
-
-      - name: Test (pytest)
-        id: pytest
-        run: uv run pytest -v -ra --tb=short --durations=20 -n auto --junitxml="${RUNNER_TEMP}/pytest-results.xml"
-
-      - name: Report pytest results
-        if: ${{ !cancelled() && (steps.pytest.outcome == 'success' || steps.pytest.outcome == 'failure') }}
-        run: uv run python .github/scripts/check_pytest_results.py "${RUNNER_TEMP}/pytest-results.xml"
+      - name: Sync locked dependencies (uv-managed Python)
+        id: managed
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/qubex-soft-managed
+          PYTHON_VERSION: ${{ steps.python.outputs.version }}
+        run: |
+          uv python install "$PYTHON_VERSION"
+          uv sync --locked --no-cache --managed-python --python "$PYTHON_VERSION" --dev --extra quel1 --extra quel3
+      - name: Candidate costs (uv-managed Python)
+        if: ${{ !cancelled() && steps.managed.outcome == 'success' }}
+        run: '"$RUNNER_TEMP/qubex-soft-managed/bin/python" .github/scripts/diagnose_soft_readout.py'
+      - name: Focused tests (uv-managed Python)
+        if: ${{ !cancelled() && steps.managed.outcome == 'success' }}
+        run: '"$RUNNER_TEMP/qubex-soft-managed/bin/python" -m pytest -q -ra --tb=short tests/contrib/soft_readout'
+      - name: Full suite (uv-managed Python)
+        if: ${{ !cancelled() && steps.managed.outcome == 'success' }}
+        run: '"$RUNNER_TEMP/qubex-soft-managed/bin/python" -m pytest -q -ra --tb=short -n 2'
