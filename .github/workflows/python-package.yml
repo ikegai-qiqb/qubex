@@ -32,28 +32,22 @@ jobs:
           python="$RUNNER_TEMP/qubex-probe-system/bin/python"
           features=$("$python" -c 'from numpy.core._multiarray_umath import __cpu_dispatch__; print(",".join(__cpu_dispatch__))')
           NPY_DISABLE_CPU_FEATURES="$features" "$python" .github/scripts/probe_soft_readout_operations.py
-      - name: Install managed interpreter and build its NumPy
-        id: managed
+      - name: Reproduce the input overwrite on system Python
+        run: '"$RUNNER_TEMP/qubex-probe-system/bin/python" .github/scripts/reproduce_numpy_temporary_elision.py'
+      - name: Run managed Python with the same NumPy and SciPy binaries
         env:
           PYTHON_VERSION: ${{ steps.system.outputs.version }}
         run: |
           uv python install "$PYTHON_VERSION"
           managed=$(uv python find --managed-python "$PYTHON_VERSION")
-          echo "python=$managed" >> "$GITHUB_OUTPUT"
-          uv pip install --python "$managed" --no-cache --no-deps --no-binary-package numpy --target "$RUNNER_TEMP/managed-numpy" 'numpy==1.26.4'
-      - name: Cross the interpreter and NumPy builds
-        env:
-          MANAGED_PYTHON: ${{ steps.managed.outputs.python }}
+          system_site="$RUNNER_TEMP/qubex-probe-system/lib/python3.14/site-packages"
+          "$managed" -c 'import runpy, site, sys; site.addsitedir(sys.argv[1]); runpy.run_path(sys.argv[2], run_name="__main__")' "$system_site" .github/scripts/reproduce_numpy_temporary_elision.py
+      - name: Replace only NumPy and repeat on system Python
         run: |
-          export QUBEX_PROBE_SITE="$RUNNER_TEMP/qubex-probe-system/lib/python3.14/site-packages"
-          export QUBEX_PROBE_SCRIPT="$GITHUB_WORKSPACE/.github/scripts/probe_soft_readout_operations.py"
-          launch='import os, pathlib, runpy, site, sys; site.addsitedir(os.environ["QUBEX_PROBE_SITE"]); sys.path.insert(0, str(pathlib.Path(os.environ["QUBEX_PROBE_SCRIPT"]).parent)); runpy.run_path(os.environ["QUBEX_PROBE_SCRIPT"], run_name="__main__")'
-          echo "::group::Managed Python with system-built NumPy"
-          "$MANAGED_PYTHON" -c "$launch"
-          echo "::endgroup::"
-          echo "::group::System Python with managed-built NumPy"
-          PYTHONPATH="$RUNNER_TEMP/managed-numpy" "$RUNNER_TEMP/qubex-probe-system/bin/python" -c "$launch"
-          echo "::endgroup::"
-          echo "::group::Managed Python with managed-built NumPy"
-          PYTHONPATH="$RUNNER_TEMP/managed-numpy" "$MANAGED_PYTHON" -c "$launch"
-          echo "::endgroup::"
+          system="$RUNNER_TEMP/qubex-probe-system/bin/python"
+          overlay="$RUNNER_TEMP/qubex-numpy2-only"
+          uv pip install --python "$system" --no-cache --no-deps --target "$overlay" 'numpy==2.5.5'
+          export PYTHONPATH="$overlay"
+          "$system" .github/scripts/reproduce_numpy_temporary_elision.py
+          "$system" .github/scripts/probe_soft_readout_operations.py
+          "$system" -m pytest -q tests/contrib/soft_readout
