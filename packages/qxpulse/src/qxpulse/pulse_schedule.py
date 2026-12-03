@@ -11,9 +11,10 @@ and qubex.simulator.
 from __future__ import annotations
 
 import logging
+import math
 import warnings
 from collections import defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from types import TracebackType
@@ -1038,3 +1039,120 @@ class PulseSchedule:
             DeprecationWarning,
             stacklevel=3,
         )
+
+
+def prepend_reset(body: PulseSchedule, *, reset: PulseSchedule) -> PulseSchedule:
+    """
+    Place a reset block before an experiment pulse schedule.
+
+    Parameters
+    ----------
+    body : PulseSchedule
+        Experiment block with the same number of samples on each channel,
+        including any initial state preparation.
+    reset : PulseSchedule
+        Aligned reset block, including any post-drive wait. A schedule
+        without channels represents an empty block.
+
+    Returns
+    -------
+    PulseSchedule
+        Independent schedule with a common start time for all body channels.
+        Body labels retain their order and reset-only labels follow them.
+
+    Raises
+    ------
+    ValueError
+        If the blocks are unaligned, the sampled waveforms are on different
+        grids, channel metadata conflicts, or reset leaves a nonzero frame
+        shift on a channel shared with the body.
+
+    Examples
+    --------
+    >>> with PulseSchedule() as reset:
+    ...     reset.add("reset-tone", Arbitrary([0.1]))
+    >>> with PulseSchedule() as body:
+    ...     body.add("Q00", Arbitrary([0.2]))
+    >>> schedule = prepend_reset(body, reset=reset)
+    >>> schedule.length
+    2
+    """
+    periods = {
+        period
+        for block in (reset, body)
+        for channel in block._channels.values()
+        for period in _sampled_periods(channel.sequence)
+    }
+    period = next(iter(periods), Waveform.SAMPLING_PERIOD)
+    if len(periods) > 1 or not math.isfinite(period) or period <= 0:
+        raise ValueError("Reset and body must use a common positive sampling period.")
+
+    reset_duration = _aligned_block_duration(reset, "reset", period)
+    body_duration = _aligned_block_duration(body, "body", period)
+    labels = dict.fromkeys([*body.labels, *reset.labels])
+    result = PulseSchedule()
+    for label in labels:
+        reset_channel = reset._channels.get(label)
+        body_channel = body._channels.get(label)
+        if (
+            reset_channel is not None
+            and body_channel is not None
+            and not math.isclose(reset.get_final_frame_shift(label), 0.0, abs_tol=1e-12)
+        ):
+            raise ValueError(f"Channel {label!r} has a nonzero reset frame shift.")
+
+        channel = _merge_channel_metadata(label, body_channel, reset_channel)
+        channel.sequence._sampling_period = period
+        result._channels[label] = channel
+        for source, duration in (
+            (reset_channel, reset_duration),
+            (body_channel, body_duration),
+        ):
+            if source is not None:
+                sequence = source.sequence.copy()
+                sequence._sampling_period = period
+                sequence.reset_cached_duration()
+                result.add(label, sequence)
+            elif duration:
+                result.add(label, Blank(duration=duration, sampling_period=period))
+
+    result._global_offset = result.duration
+    return result
+
+
+def _sampled_periods(sequence: PulseArray) -> Iterator[float]:
+    """Yield the sampling periods of the waveforms inside a pulse array."""
+    for waveform in sequence.waveforms:
+        if isinstance(waveform, PulseArray):
+            yield from _sampled_periods(waveform)
+        elif waveform.length:
+            yield waveform.sampling_period
+
+
+def _aligned_block_duration(block: PulseSchedule, name: str, period: float) -> float:
+    """Return the duration from the common channel sample count."""
+    first_channel = next(iter(block._channels.values()), None)
+    if first_channel is None:
+        return 0.0
+    if not block.is_valid():
+        raise ValueError(f"The {name} block must have aligned channels.")
+    return first_channel.sequence.length * period
+
+
+def _merge_channel_metadata(
+    label: str, body: PulseChannel | None, reset: PulseChannel | None
+) -> PulseChannel:
+    """Merge metadata for one output channel."""
+    channel = PulseChannel(label)
+    for field_name in ("frequency", "target", "frame"):
+        body_value = getattr(body, field_name, None)
+        reset_value = getattr(reset, field_name, None)
+        if body_value is None:
+            body_value = reset_value
+        elif reset_value is not None and body_value != reset_value:
+            raise ValueError(
+                f"Channel {label!r} has conflicting {field_name}: "
+                f"body {body_value!r}, reset {reset_value!r}."
+            )
+        setattr(channel, field_name, body_value)
+    return channel
