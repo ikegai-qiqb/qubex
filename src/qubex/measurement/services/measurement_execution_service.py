@@ -1304,6 +1304,7 @@ class MeasurementExecutionService:
         self,
         pulse_schedule: PulseSchedule,
         *,
+        shot_prefix: PulseSchedule | None = None,
         frequencies: dict[str, float] | None = None,
         readout_amplitudes: dict[str, float] | None = None,
         readout_duration: float | None = None,
@@ -1321,6 +1322,7 @@ class MeasurementExecutionService:
         """Build a `MeasurementSchedule` from a pulse schedule and options."""
         measurement_schedule = self.schedule_builder.build(
             schedule=pulse_schedule,
+            shot_prefix=shot_prefix,
             frequencies=frequencies,
             readout_amplitudes=readout_amplitudes,
             readout_duration=readout_duration,

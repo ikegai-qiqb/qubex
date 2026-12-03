@@ -1104,6 +1104,7 @@ class Measurement:
         self,
         pulse_schedule: PulseSchedule,
         *,
+        shot_prefix: PulseSchedule | None = None,
         frequencies: dict[str, float] | None = None,
         readout_amplitudes: dict[str, float] | None = None,
         readout_duration: float | None = None,
@@ -1125,6 +1126,8 @@ class Measurement:
         ----------
         pulse_schedule : PulseSchedule
             Pulse schedule to augment with readout instructions.
+        shot_prefix : PulseSchedule | None, optional
+            Drive block to prepend before readout and capture timing are built.
         frequencies : dict[str, float] | None, optional
             Channel-frequency overrides keyed by schedule label.
         readout_amplitudes : dict[str, float] | None, optional
@@ -1164,6 +1167,7 @@ class Measurement:
         """
         return self.execution_service.build_measurement_schedule(
             pulse_schedule=pulse_schedule,
+            shot_prefix=shot_prefix,
             frequencies=frequencies,
             readout_amplitudes=readout_amplitudes,
             readout_duration=readout_duration,

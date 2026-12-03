@@ -63,6 +63,7 @@ from qubex.typing import (
     MeasurementMode,
     ParametricPulseSchedule,
     ParametricWaveformDict,
+    ResetPolicy,
     TargetMap,
     TimeLike,
 )
@@ -1430,6 +1431,24 @@ class Experiment:
             plot=plot,
         )
 
+    def register_reset_schedule(self, target: str, schedule: PulseSchedule) -> None:
+        """
+        Register a verified single-qubit reset block for this session.
+
+        Parameters
+        ----------
+        target : str
+            Active qubit label for which the reset was verified.
+        schedule : PulseSchedule
+            Reset drive and any post-drive wait on configured generator targets.
+
+        Notes
+        -----
+        Register after configuring the session. Reconfiguration, reload, and
+        disconnection clear the registration.
+        """
+        self.measurement_service.register_reset_schedule(target, schedule)
+
     async def run_measurement(
         self,
         schedule: PulseSchedule | MeasurementSchedule,
@@ -1449,6 +1468,7 @@ class Experiment:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
+        reset: ResetPolicy = "off",
     ) -> MeasurementResult:
         """
         Run one async measurement from a pulse or measurement schedule.
@@ -1488,6 +1508,10 @@ class Experiment:
             Whether to insert pump/readout amplification pulses.
         final_measurement : bool | None, optional
             Whether to append final readout pulses at schedule tail.
+        reset : {"off", "auto", "required"}, optional
+            Prepend a registered reset for a single-qubit `PulseSchedule`.
+            `auto` uses a registration when available. `required` requires one.
+            The default, `off`, executes the input without inserting a reset.
 
         Returns
         -------
@@ -1500,6 +1524,7 @@ class Experiment:
         """
         return await self.measurement_service.run_measurement(
             schedule=schedule,
+            reset=reset,
             frequencies=frequencies,
             readout_amplitudes=readout_amplitudes,
             readout_duration=readout_duration,
@@ -1537,6 +1562,7 @@ class Experiment:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
+        reset: ResetPolicy = "off",
         plot: bool | None = None,
         enable_tqdm: bool | None = None,
     ) -> SweepMeasurementResult:
@@ -1580,6 +1606,8 @@ class Experiment:
             Whether to insert pump/readout amplification pulses.
         final_measurement : bool | None, optional
             Whether to append final readout pulses at schedule tail.
+        reset : {"off", "auto", "required"}, optional
+            Shot reset policy as in `run_measurement`, applied at each sweep point.
         plot : bool | None, optional
             Whether to plot IQ trajectories over sweep points.
         enable_tqdm : bool | None, optional
@@ -1604,6 +1632,7 @@ class Experiment:
         """
         return await self.measurement_service.run_sweep_measurement(
             schedule=schedule,
+            reset=reset,
             sweep_values=sweep_values,
             n_shots=n_shots,
             shot_interval=shot_interval,
@@ -1645,6 +1674,7 @@ class Experiment:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
+        reset: ResetPolicy = "off",
         plot: bool | None = None,
         enable_tqdm: bool | None = None,
     ) -> NDSweepMeasurementResult:
@@ -1691,6 +1721,8 @@ class Experiment:
             Whether to insert pump/readout amplification pulses.
         final_measurement : bool | None, optional
             Whether to append final readout pulses at schedule tail.
+        reset : {"off", "auto", "required"}, optional
+            Shot reset policy as in `run_measurement`, applied at each sweep point.
         plot : bool | None, optional
             Reserved plotting flag for ND sweeps.
         enable_tqdm : bool | None, optional
@@ -1714,6 +1746,7 @@ class Experiment:
         """
         return await self.measurement_service.run_ndsweep_measurement(
             schedule=schedule,
+            reset=reset,
             sweep_points=sweep_points,
             sweep_axes=sweep_axes,
             n_shots=n_shots,

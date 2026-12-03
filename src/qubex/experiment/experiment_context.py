@@ -7,12 +7,14 @@ import logging
 import sys
 from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
 import numpy as np
 from numpy.typing import NDArray
+from qxpulse import PulseSchedule
 from rich.console import Console
 from rich.prompt import Confirm
 from rich.table import Table
@@ -72,6 +74,15 @@ from .models.rabi_param import RabiParam
 logger = logging.getLogger(__name__)
 
 console = Console()
+
+
+@dataclass(frozen=True)
+class RegisteredResetSchedule:
+    """Bind a verified pulse schedule to its system and generator targets."""
+
+    system: ExperimentSystem
+    targets: dict[str, Target]
+    schedule: PulseSchedule
 
 
 class ExperimentContext:
@@ -214,6 +225,7 @@ class ExperimentContext:
         self._classifier_type: Final = classifier_type
         self._configuration_mode: Final = configuration_mode
         self._calibration_valid_days: Final = calibration_valid_days
+        self.reset_schedules: dict[str, RegisteredResetSchedule] = {}
         self._measurement = Measurement(
             chip_id=resolved_chip_id,
             system_id=system_id,

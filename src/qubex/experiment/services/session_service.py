@@ -53,6 +53,7 @@ class SessionService:
 
     def disconnect(self) -> None:
         """Disconnect backend resources via measurement facade."""
+        self.ctx.reset_schedules.clear()
         self.measurement.disconnect()
 
     def connect(
@@ -76,6 +77,7 @@ class SessionService:
 
     def reload(self) -> None:
         """Reload measurement configuration and synchronize sampling period."""
+        self.ctx.reset_schedules.clear()
         try:
             self.measurement.reload(configuration_mode=self.ctx.configuration_mode)
             self._sync_pulse_sampling_period()
@@ -163,6 +165,7 @@ class SessionService:
         if mode is None:
             mode = self.ctx.configuration_mode
 
+        self.ctx.reset_schedules.clear()
         system_manager = self.ctx.system_manager
         system_manager.load(
             chip_id=self.ctx.chip_id,
