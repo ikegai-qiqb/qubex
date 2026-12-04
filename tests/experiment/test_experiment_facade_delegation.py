@@ -922,7 +922,7 @@ def test_run_ndsweep_measurement_delegates_to_measurement_service() -> None:
             "run_ndsweep_measurement",
             {
                 "schedule": schedule,
-                "reset": "off",
+                "reset": None,
                 "sweep_points": sweep_points,
                 "sweep_axes": sweep_axes,
                 "frequencies": None,

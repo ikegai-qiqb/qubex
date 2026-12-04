@@ -1449,6 +1449,32 @@ class Experiment:
         """
         self.measurement_service.register_reset_schedule(target, schedule)
 
+    @contextmanager
+    def use_reset(self, policy: ResetPolicy) -> Iterator[None]:
+        """
+        Set the shot reset policy within a block of experiment calls.
+
+        Parameters
+        ----------
+        policy : {"off", "auto", "required"}
+            In supported single-qubit measurements, apply a registered reset
+            when available with `auto`, require one with `required`, or
+            disable reset with `off`.
+
+        Notes
+        -----
+        The policy applies to `measure`, `execute`, and the async measurement
+        and sweep entry points, including experiment routines that use them.
+        An explicit `reset` argument on an async measurement takes precedence.
+
+        Examples
+        --------
+        >>> with exp.use_reset("required"):
+        ...     result = exp.t1_experiment("Q024")
+        """
+        with self.measurement_service.use_reset(policy):
+            yield
+
     async def run_measurement(
         self,
         schedule: PulseSchedule | MeasurementSchedule,
@@ -1468,7 +1494,7 @@ class Experiment:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
-        reset: ResetPolicy = "off",
+        reset: ResetPolicy | None = None,
     ) -> MeasurementResult:
         """
         Run one async measurement from a pulse or measurement schedule.
@@ -1508,10 +1534,10 @@ class Experiment:
             Whether to insert pump/readout amplification pulses.
         final_measurement : bool | None, optional
             Whether to append final readout pulses at schedule tail.
-        reset : {"off", "auto", "required"}, optional
+        reset : {"off", "auto", "required"} | None, optional
             Prepend a registered reset for a single-qubit `PulseSchedule`.
             `auto` uses a registration when available. `required` requires one.
-            The default, `off`, executes the input without inserting a reset.
+            `None` inherits `use_reset()` and defaults to `off` outside a scope.
 
         Returns
         -------
@@ -1562,7 +1588,7 @@ class Experiment:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
-        reset: ResetPolicy = "off",
+        reset: ResetPolicy | None = None,
         plot: bool | None = None,
         enable_tqdm: bool | None = None,
     ) -> SweepMeasurementResult:
@@ -1606,7 +1632,7 @@ class Experiment:
             Whether to insert pump/readout amplification pulses.
         final_measurement : bool | None, optional
             Whether to append final readout pulses at schedule tail.
-        reset : {"off", "auto", "required"}, optional
+        reset : {"off", "auto", "required"} | None, optional
             Shot reset policy as in `run_measurement`, applied at each sweep point.
         plot : bool | None, optional
             Whether to plot IQ trajectories over sweep points.
@@ -1674,7 +1700,7 @@ class Experiment:
         readout_drag_coeff: float | None = None,
         readout_amplification: bool | None = None,
         final_measurement: bool | None = None,
-        reset: ResetPolicy = "off",
+        reset: ResetPolicy | None = None,
         plot: bool | None = None,
         enable_tqdm: bool | None = None,
     ) -> NDSweepMeasurementResult:
@@ -1721,7 +1747,7 @@ class Experiment:
             Whether to insert pump/readout amplification pulses.
         final_measurement : bool | None, optional
             Whether to append final readout pulses at schedule tail.
-        reset : {"off", "auto", "required"}, optional
+        reset : {"off", "auto", "required"} | None, optional
             Shot reset policy as in `run_measurement`, applied at each sweep point.
         plot : bool | None, optional
             Reserved plotting flag for ND sweeps.

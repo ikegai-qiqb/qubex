@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -74,6 +75,9 @@ from .models.rabi_param import RabiParam
 logger = logging.getLogger(__name__)
 
 console = Console()
+_FREQUENCY_SCOPES: ContextVar[
+    tuple[tuple[ExperimentContext, Mapping[str, float]], ...]
+] = ContextVar("qubex_frequency_scopes", default=())
 
 
 @dataclass(frozen=True)
@@ -1248,9 +1252,24 @@ class ExperimentContext:
         """Temporarily override target frequencies within the context."""
         if frequencies is None:
             yield
-        else:
-            with self.system_manager.modified_frequencies(frequencies):
+            return
+
+        overrides = dict(frequencies)
+        with self.system_manager.modified_frequencies(overrides):
+            token = _FREQUENCY_SCOPES.set((*_FREQUENCY_SCOPES.get(), (self, overrides)))
+            try:
                 yield
+            finally:
+                _FREQUENCY_SCOPES.reset(token)
+
+    @property
+    def frequency_overrides(self) -> dict[str, float]:
+        """Return the effective temporary carrier settings for this Experiment."""
+        overrides: dict[str, float] = {}
+        for owner, scope in _FREQUENCY_SCOPES.get():
+            if owner is self:
+                overrides.update(scope)
+        return overrides
 
     def _resolve_dc_mux(self, mux: int | str | None = None) -> Mux:
         """Resolve the mux used for DC voltage operations."""

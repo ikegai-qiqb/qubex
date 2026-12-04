@@ -823,8 +823,9 @@ class Measurement:
 
     def measure(
         self,
-        waveforms: Mapping[str, IQArray],
+        waveforms: Mapping[str, IQArray] | PulseSchedule,
         *,
+        shot_prefix: PulseSchedule | None = None,
         n_shots: int | None = None,
         shot_interval: float | None = None,
         shot_averaging: bool | None = None,
@@ -847,9 +848,11 @@ class Measurement:
 
         Parameters
         ----------
-        waveforms : Mapping[str, IQArray]
-            Control waveforms keyed by target label. Each waveform is a complex
-            I/Q array sampled at `sampling_period` ns.
+        waveforms : Mapping[str, IQArray] | PulseSchedule
+            A pulse schedule or I/Q arrays keyed by target label and sampled at
+            `sampling_period` ns.
+        shot_prefix : PulseSchedule | None, optional
+            Drive block to prepend to each shot before assembling readout.
         n_shots : int | None, optional
             Number of shots.
         shot_interval : float | None, optional
@@ -905,6 +908,7 @@ class Measurement:
         """
         return self.execution_service.measure(
             waveforms=waveforms,
+            shot_prefix=shot_prefix,
             n_shots=n_shots,
             shot_interval=shot_interval,
             shot_averaging=shot_averaging,
@@ -927,6 +931,7 @@ class Measurement:
         self,
         schedule: PulseSchedule | TargetMap[IQArray],
         *,
+        shot_prefix: PulseSchedule | None = None,
         n_shots: int | None = None,
         shot_interval: float | None = None,
         shot_averaging: bool | None = None,
@@ -952,6 +957,8 @@ class Measurement:
         ----------
         schedule : PulseSchedule | TargetMap[IQArray]
             Pulse schedule or waveform mapping to execute.
+        shot_prefix : PulseSchedule | None, optional
+            Drive block to prepend to each shot before assembling readout.
         n_shots : int | None, optional
             Number of shots.
         shot_interval : float | None, optional
@@ -1009,6 +1016,7 @@ class Measurement:
         """
         return self.execution_service.execute(
             schedule=schedule,
+            shot_prefix=shot_prefix,
             n_shots=n_shots,
             shot_interval=shot_interval,
             shot_averaging=shot_averaging,

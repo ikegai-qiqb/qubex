@@ -842,8 +842,9 @@ class MeasurementExecutionService:
 
     def measure(
         self,
-        waveforms: Mapping[str, IQArray],
+        waveforms: Mapping[str, IQArray] | PulseSchedule,
         *,
+        shot_prefix: PulseSchedule | None = None,
         n_shots: int | None = None,
         shot_interval: float | None = None,
         shot_averaging: bool | None = None,
@@ -866,8 +867,10 @@ class MeasurementExecutionService:
 
         Parameters
         ----------
-        waveforms : Mapping[str, IQArray]
-            Control waveforms for each target.
+        waveforms : Mapping[str, IQArray] | PulseSchedule
+            Pulse schedule or control waveforms for each target.
+        shot_prefix : PulseSchedule | None, optional
+            Drive block to prepend to each shot before assembling readout.
 
         n_shots : int | None, optional
             Number of shots.
@@ -920,6 +923,7 @@ class MeasurementExecutionService:
 
         result = self.execute(
             schedule=waveforms,
+            shot_prefix=shot_prefix,
             n_shots=n_shots,
             shot_interval=shot_interval,
             shot_averaging=shot_averaging,
@@ -949,6 +953,7 @@ class MeasurementExecutionService:
         self,
         schedule: PulseSchedule | TargetMap[IQArray],
         *,
+        shot_prefix: PulseSchedule | None = None,
         n_shots: int | None = None,
         shot_interval: float | None = None,
         shot_averaging: bool | None = None,
@@ -974,6 +979,8 @@ class MeasurementExecutionService:
         ----------
         schedule : PulseSchedule | TargetMap[IQArray]
             Pulse schedule or control waveforms.
+        shot_prefix : PulseSchedule | None, optional
+            Drive block to prepend to each shot before assembling readout.
 
         n_shots : int | None, optional
             Number of shots.
@@ -1149,6 +1156,7 @@ class MeasurementExecutionService:
 
         measurement_schedule = self.build_measurement_schedule(
             pulse_schedule=schedule,
+            shot_prefix=shot_prefix,
             frequencies=frequencies,
             readout_amplitudes=readout_amplitudes,
             readout_duration=readout_duration,

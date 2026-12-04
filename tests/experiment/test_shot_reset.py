@@ -1,7 +1,7 @@
-"""Tests for optional reset blocks in async Experiment measurements."""
+"""Tests for optional reset blocks in Experiment measurements."""
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from itertools import product
 from types import SimpleNamespace
 from typing import Any, cast
@@ -10,16 +10,25 @@ import pytest
 import tunits.units as units
 from qxpulse import Arbitrary, Blank, PulseSchedule, Waveform
 
+from qubex.analysis import FitResult, FitStatus, fitting
 from qubex.experiment import Experiment
+from qubex.experiment.experiment_context import ExperimentContext
+from qubex.experiment.services.characterization_service import CharacterizationService
 from qubex.experiment.services.measurement_service import MeasurementService
-from qubex.measurement import Measurement
+from qubex.measurement import Measurement, MeasurementSchedule
 from qubex.measurement.measurement_constraint_profile import (
     MeasurementConstraintProfile,
 )
+from qubex.measurement.measurement_result_converter import MeasurementResultConverter
 from qubex.measurement.measurement_schedule_builder import MeasurementScheduleBuilder
 from qubex.measurement.services.measurement_execution_service import (
     MeasurementExecutionService,
 )
+
+
+class _Context(SimpleNamespace):
+    modified_frequencies = ExperimentContext.modified_frequencies
+    frequency_overrides = ExperimentContext.frequency_overrides
 
 
 @pytest.fixture
@@ -74,9 +83,9 @@ def experiment(monkeypatch):
     monkeypatch.setattr(measurement, "run_measurement", run_measurement)
     monkeypatch.setattr(measurement, "run_sweep_measurement", run_sweep_measurement)
     monkeypatch.setattr(measurement, "run_ndsweep_measurement", run_ndsweep_measurement)
-    context = SimpleNamespace(
+    context = _Context(
         measurement=measurement,
-        modified_frequencies=lambda _: nullcontext(),
+        system_manager=SimpleNamespace(modified_frequencies=lambda _: nullcontext()),
         experiment_system=object(),
         qubit_labels=["Q00", "Q01"],
         reset_schedules={},
@@ -90,6 +99,7 @@ def experiment(monkeypatch):
         experiment_context=cast(Any, context), pulse_service=cast(Any, pulse_service)
     )
     exp = object.__new__(Experiment)
+    exp.__dict__["_experiment_context"] = context
     exp.__dict__["_measurement_service"] = service
     return exp
 
@@ -169,6 +179,235 @@ def test_auto_skips_missing_reset_and_off_skips_registered_reset(
 
     assert off.pulse_schedule.labels == without.pulse_schedule.labels == ["Q00", "RQ00"]
     assert off.capture_schedule == without.capture_schedule
+
+
+def test_reset_scope_restores_nested_policy_after_exception(experiment, reset_schedule):
+    """Inner scopes and explicit overrides restore or bypass the outer policy."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+
+    async def measure_labels(**options):
+        shot, _ = await experiment.run_measurement(_body(), **options)
+        return shot.pulse_schedule.labels
+
+    def abort_measurement():
+        assert "Q01-ef" not in asyncio.run(measure_labels())
+        raise RuntimeError("aborted")
+
+    with experiment.use_reset("required"):
+        assert "Q01-ef" in asyncio.run(measure_labels())
+        with pytest.raises(RuntimeError, match="aborted"), experiment.use_reset("off"):
+            abort_measurement()
+        assert "Q01-ef" in asyncio.run(measure_labels())
+        assert "Q01-ef" not in asyncio.run(measure_labels(reset="off"))
+    assert "Q01-ef" not in asyncio.run(measure_labels())
+
+
+def test_reset_scope_is_local_to_its_experiment(experiment, reset_schedule):
+    """The reset scope does not follow a different Experiment instance."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    other = object.__new__(Experiment)
+    other.__dict__["_measurement_service"] = MeasurementService(
+        experiment_context=experiment.measurement_service.ctx,
+        pulse_service=experiment.measurement_service.pulse,
+    )
+
+    with experiment.use_reset("required"):
+        shot, _ = cast(
+            tuple[MeasurementSchedule, object],
+            asyncio.run(other.run_measurement(_body())),
+        )
+    assert "Q01-ef" not in shot.pulse_schedule.labels
+
+
+def test_reset_policies_are_isolated_between_async_tasks(experiment, reset_schedule):
+    """Overlapping tasks on the same Experiment keep their own reset scopes."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+
+    async def measure(policy):
+        with experiment.use_reset(policy):
+            await asyncio.sleep(0)
+            shot, _ = await experiment.run_measurement(_body())
+            return "Q01-ef" in shot.pulse_schedule.labels
+
+    async def measure_both():
+        return await asyncio.gather(measure("required"), measure("off"))
+
+    assert asyncio.run(measure_both()) == [True, False]
+
+
+@pytest.fixture
+def sync_sweep(experiment, monkeypatch, tmp_path):
+    """Record schedules and raw saves at the real synchronous execution boundary."""
+    service = experiment.measurement_service
+    context = service.ctx
+    measurement = context.measurement
+    shots = []
+    saved = []
+    frequency_scopes = []
+
+    @contextmanager
+    def modified_frequencies(frequencies):
+        if frequencies is not None:
+            frequency_scopes.append(frequencies)
+        yield
+
+    def execute_sync(*, schedule, config):
+        shots.append(schedule)
+        return SimpleNamespace(save=saved.append)
+
+    async def run_batch(schedule, *, sweep_values, config, on_point):
+        shots.extend(schedule(value) for value in sweep_values)
+        return SimpleNamespace(results=[object() for _ in sweep_values])
+
+    signal = SimpleNamespace(kerneled=0.2j)
+    for name, value in {
+        "sampling_period": 2.0,
+        "measurement_schedule_runner": SimpleNamespace(execute_sync=execute_sync),
+        "measurement_config_factory": SimpleNamespace(create=dict),
+        "system_manager": SimpleNamespace(rawdata_dir=tmp_path),
+        "backend_controller": SimpleNamespace(box_config={}),
+        "classifiers": {},
+    }.items():
+        monkeypatch.setattr(
+            MeasurementExecutionService, name, property(lambda _, value=value: value)
+        )
+    monkeypatch.setattr(measurement, "run_sweep_measurement", run_batch)
+    monkeypatch.setattr(
+        MeasurementResultConverter,
+        "to_measure_result",
+        lambda _: SimpleNamespace(data={"Q00": signal}),
+    )
+    monkeypatch.setattr(
+        MeasurementResultConverter,
+        "to_multiple_measure_result",
+        lambda *_, **__: SimpleNamespace(data={"Q00": [signal]}, mode="avg", config={}),
+    )
+    context.system_manager.modified_frequencies = modified_frequencies
+    context.state_centers = {}
+    context.ordered_qubit_labels = list
+    context.reset_awg_and_capunits = lambda **_: None
+    context.get_rabi_param = lambda _: SimpleNamespace(
+        normalize=lambda values: values.imag
+    )
+    context.config_loader = SimpleNamespace(
+        experiment_config={"sweep_execution": "sequential"}
+    )
+    context.util = SimpleNamespace(
+        create_qubit_subgroups=lambda targets: [targets],
+        discretize_time_range=lambda values, **_: values,
+    )
+    service.pulse.validate_rabi_params = lambda _: None
+    service.pulse.get_hpi_pulse = lambda _: Arbitrary([0.3])
+    service.pulse.get_pulse_for_state = lambda *_: Arbitrary([0.4])
+    experiment.__dict__["_characterization_service"] = CharacterizationService(
+        experiment_context=context,
+        measurement_service=service,
+        calibration_service=cast(Any, None),
+        pulse_service=service.pulse,
+    )
+    monkeypatch.setattr(
+        fitting,
+        "fit_exp_decay",
+        lambda **_: FitResult(
+            status=FitStatus.SUCCESS,
+            data={"tau": 20.0, "tau_err": 1.0, "r2": 0.99},
+            figure=cast(Any, object()),
+        ),
+    )
+    return SimpleNamespace(shots=shots, saved=saved, frequency_scopes=frequency_scopes)
+
+
+@pytest.mark.parametrize("execution", ["sequential", "batch"])
+def test_t1_inherits_reset_in_each_sweep_mode(
+    experiment, reset_schedule, sync_sweep, execution
+):
+    """Existing T1 appends one reset per shot and preserves its synchronous result."""
+    experiment.measurement_service.ctx.config_loader.experiment_config[
+        "sweep_execution"
+    ] = execution
+    experiment.register_reset_schedule("Q00", reset_schedule)
+
+    async def t1_in_notebook():
+        with experiment.use_reset("required"):
+            return experiment.t1_experiment("Q00", time_range=[2, 4], plot=False)
+
+    assert asyncio.run(t1_in_notebook()).data["Q00"].t1 == 20.0
+    assert len(sync_sweep.shots) == 2
+    assert len(sync_sweep.saved) == (2 if execution == "sequential" else 0)
+    for shot, capture_start in zip(sync_sweep.shots, (10.0, 12.0), strict=True):
+        assert shot.pulse_schedule.get_sampled_sequence("Q01-ef")[0] == pytest.approx(
+            0.2
+        )
+        assert shot.pulse_schedule.get_pulse_ranges(["Q01-ef"])["Q01-ef"] == [range(1)]
+        [capture] = shot.capture_schedule.captures
+        assert capture.channels == ["RQ00"]
+        assert capture.start_time == pytest.approx(capture_start)
+
+
+def test_sequential_sweep_preserves_preparation_and_checks_scoped_carrier(
+    experiment, reset_schedule, sync_sweep
+):
+    """Outer frequency overrides reach prefix validation without a second hardware scope."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    with experiment.use_reset("required"):
+        with pytest.raises(ValueError, match="Q01-ef"):
+            experiment.sweep_parameter(
+                _body, sweep_range=[0.3], frequencies={"Q01-ef": 4.2}, plot=False
+            )
+        assert not sync_sweep.shots
+        experiment.sweep_parameter(
+            _body,
+            sweep_range=[0.3],
+            initial_states={"Q00": "e"},
+            repetitions=2,
+            frequencies={"Q00": 4.2},
+            plot=False,
+        )
+
+    assert sync_sweep.frequency_scopes == [{"Q01-ef": 4.2}, {"Q00": 4.2}]
+    [shot] = sync_sweep.shots
+    assert shot.pulse_schedule.get_sampled_sequence("Q00") == pytest.approx(
+        [0, 0, 0.4, 0.3, 0.3, 0]
+    )
+    assert shot.pulse_schedule.get_frequency("Q00") == 4.2
+
+
+def test_sequential_reset_keeps_unrelated_frequency_settings(
+    experiment, reset_schedule, sync_sweep
+):
+    """A temporary setting can include a channel outside the shot."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    with experiment.use_reset("required"):
+        experiment.sweep_parameter(
+            _body, sweep_range=[0.3], frequencies={"Q01": 4.2}, plot=False
+        )
+
+    [shot] = sync_sweep.shots
+    assert "Q01" not in shot.pulse_schedule.labels
+    assert sync_sweep.frequency_scopes == [{"Q01": 4.2}]
+
+
+@pytest.mark.parametrize("synchronous", [False, True])
+def test_reset_checks_frequency_overrides_from_an_enclosing_scope(
+    experiment, reset_schedule, sync_sweep, synchronous
+):
+    """An enclosing frequency scope cannot detune a registered reset drive."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+
+    def measure():
+        if synchronous:
+            return experiment.measure(_body())
+        return asyncio.run(experiment.run_measurement(_body()))
+
+    with experiment.use_reset("required"):
+        with experiment.modified_frequencies({"Q01-ef": 4.2}):
+            with pytest.raises(ValueError, match="Q01-ef"):
+                measure()
+            with experiment.modified_frequencies({"Q01-ef": 4.1}):
+                measure()
+            with pytest.raises(ValueError, match="Q01-ef"):
+                measure()
+        measure()
 
 
 def test_required_reset_rejects_missing_registration(experiment):
