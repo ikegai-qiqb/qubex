@@ -40,6 +40,31 @@ def test_empty_list():
     assert arr.times == pytest.approx([])
 
 
+def test_explicit_sampling_period_survives_array_transforms(monkeypatch):
+    """Arrays and their transforms retain an explicitly selected sampling grid."""
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 2.0)
+    arr = PulseArray([Arbitrary([0, 1, 2], sampling_period=0.4)], sampling_period=0.4)
+
+    for transformed in (arr, arr.flattened(), arr.inverted()):
+        assert transformed.sampling_period == 0.4
+        assert transformed.duration == pytest.approx(1.2)
+
+
+def test_plot_ends_on_the_arrays_sampling_grid(monkeypatch):
+    """The final step in the waveform plot uses the array's sampling period."""
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 2.0)
+    arr = PulseArray([Arbitrary([0, 1, 2], sampling_period=0.4)], sampling_period=0.4)
+    plots = []
+    monkeypatch.setattr(
+        "qxpulse.pulse_array.show_figure", lambda fig, **_: plots.append(fig)
+    )
+
+    arr.plot(show_physical_pulse=True)
+
+    [figure] = plots
+    assert figure.data[0].x == pytest.approx([0.0, 0.4, 0.8, 1.2])
+
+
 def test_init():
     """PulseArray should be initialized with valid parameters."""
     pulse_1 = Arbitrary([0, -0.5, +0.5j])

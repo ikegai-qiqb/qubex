@@ -30,6 +30,7 @@ from .experiment.efh_ramsey_experiment import (
     ef_ramsey_experiment,
     fh_ramsey_experiment,
 )
+from .experiment.f0g1_reset import prepare_f0g1_reset
 from .experiment.gef_population_estimation import (
     GefPopulationCalibration,
     GefPopulationFit,
@@ -224,6 +225,7 @@ __all__ = [
     "pb_experiment_1q",
     "pb_experiment_2q",
     "plot_cpmg_results",
+    "prepare_f0g1_reset",
     "purity_benchmarking",
     "purity_sequence_1q",
     "purity_sequence_2q",

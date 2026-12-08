@@ -36,6 +36,8 @@ class PulseArray(Waveform):
         Detuning of the pulse array in GHz.
     phase : float, optional
         Phase shift of the pulse array in rad.
+    sampling_period : float, optional
+        Sampling period in ns. Defaults to `Waveform.SAMPLING_PERIOD`.
 
     Examples
     --------
@@ -60,11 +62,13 @@ class PulseArray(Waveform):
         scale: float | None = None,
         detuning: float | None = None,
         phase: float | None = None,
+        sampling_period: float | None = None,
     ):
         super().__init__(
             scale=scale,
             detuning=detuning,
             phase=phase,
+            sampling_period=sampling_period,
         )
         self._elements: list[Waveform | PhaseShift] = (
             list(elements) if elements is not None else []
@@ -303,7 +307,7 @@ class PulseArray(Waveform):
 
     def inverted(self) -> PulseArray:
         """Return a copy of the pulse array with the time inverted."""
-        new_array = PulseArray()
+        new_array = PulseArray(sampling_period=self.sampling_period)
         for obj in reversed(self.flattened_elements):
             if isinstance(obj, Pulse):
                 new_array.add(obj.inverted())
@@ -315,7 +319,7 @@ class PulseArray(Waveform):
 
     def flattened(self) -> PulseArray:
         """Return a copy of the pulse array with the nested pulse arrays flattened."""
-        new_array = PulseArray()
+        new_array = PulseArray(sampling_period=self.sampling_period)
         for obj in self.flattened_elements:
             if isinstance(obj, (Pulse, PhaseShift)):
                 new_array.add(obj)
@@ -356,7 +360,7 @@ class PulseArray(Waveform):
             logger.warning("Waveform is empty.")
             return
 
-        times = np.append(self.times, self.times[-1] + self.SAMPLING_PERIOD)
+        times = np.append(self.times, self.duration)
 
         if show_physical_pulse:
             values = self.get_values(apply_frame_shifts=True)
