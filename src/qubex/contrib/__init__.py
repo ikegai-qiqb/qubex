@@ -30,7 +30,7 @@ from .experiment.efh_ramsey_experiment import (
     ef_ramsey_experiment,
     fh_ramsey_experiment,
 )
-from .experiment.f0g1_reset import prepare_f0g1_reset
+from .experiment.f0g1_reset import evaluate_f0g1_reset, prepare_f0g1_reset
 from .experiment.gef_population_estimation import (
     GefPopulationCalibration,
     GefPopulationFit,
@@ -187,6 +187,7 @@ __all__ = [
     "estimate_fh_frequency_from_chevron_adaptive",
     "estimate_qubit_frequency_from_chevron",
     "estimate_qubit_frequency_from_chevron_adaptive",
+    "evaluate_f0g1_reset",
     "fh_ramsey_experiment",
     "filtered_ckp_experiment",
     "fit_gef_population",

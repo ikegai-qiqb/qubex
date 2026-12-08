@@ -116,7 +116,7 @@ def _prepare_reset_targets(
     exp: Experiment,
     backend: Quel3BackendController,
     target: str,
-    frequencies: dict[str, float],
+    schedule: PulseSchedule,
 ) -> None:
     """Deploy missing reset aliases on the configured qubit port."""
     targets = exp.experiment_system.gen_targets
@@ -130,7 +130,9 @@ def _prepare_reset_targets(
         spec.alias: spec for spec in backend.get_instrument_configuration().instruments
     }
     missing: dict[str, float] = {}
-    for label, frequency in frequencies.items():
+    for label, frequency in schedule.get_frequencies().items():
+        if frequency is None:
+            continue
         registered = targets.get(label)
         if registered is not None and (
             registered.qubit != target
@@ -172,6 +174,8 @@ def _prepare_reset_targets(
 
 def _grid_duration(name: str, duration: float, sampling_period: float) -> float:
     """Keep saved timings on the sample grid, allowing numerical roundoff."""
+    if not math.isfinite(sampling_period) or sampling_period <= 0:
+        raise ValueError("The QuEL-3 sampling period must be finite and positive.")
     samples = duration / sampling_period
     if math.isfinite(samples):
         rounded = round(samples)
@@ -183,13 +187,19 @@ def _grid_duration(name: str, duration: float, sampling_period: float) -> float:
 
 
 def _build_reset_schedule(
-    target: str, parameters: _ResetParameters, sampling_period: float
+    target: str,
+    parameters: _ResetParameters,
+    sampling_period: float,
+    *,
+    drive_duration_ns: float | None = None,
 ) -> PulseSchedule:
     """Build two simultaneous flat-top drives followed by their common wait."""
-    if not math.isfinite(sampling_period) or sampling_period <= 0:
-        raise ValueError("The QuEL-3 sampling period must be finite and positive.")
     drive = _grid_duration(
-        "drive_duration_ns", parameters.drive_duration_ns, sampling_period
+        "drive_duration_ns",
+        parameters.drive_duration_ns
+        if drive_duration_ns is None
+        else drive_duration_ns,
+        sampling_period,
     )
     ramp = _grid_duration(
         "ramp_duration_ns", parameters.ramp_duration_ns, sampling_period
@@ -199,6 +209,8 @@ def _build_reset_schedule(
     )
     if ramp == 0:
         raise ValueError("ramp_duration_ns must span at least one sample.")
+    if drive < 2 * ramp:
+        raise ValueError("drive_duration_ns must cover two ramp_duration_ns intervals.")
     tones = (
         (f"{target}-f0g1", parameters.f0g1_amplitude, parameters.f0g1_frequency_ghz),
         (
@@ -229,6 +241,29 @@ def _build_reset_schedule(
     return schedule
 
 
+def _load_configured_reset(
+    exp: Experiment, target: str, path: Path | str | None
+) -> tuple[Quel3BackendController, _ResetParameters]:
+    """Resolve the backend and saved settings for an active QuEL-3 target."""
+    backend = exp.backend_controller
+    if not isinstance(backend, Quel3BackendController):
+        raise TypeError("f0g1 reset requires a QuEL-3 backend.")
+    if not exp.is_connected():
+        raise RuntimeError(
+            "Connect and configure the QuEL-3 experiment before preparing f0g1 reset."
+        )
+    if target not in exp.qubit_labels or target not in exp.targets:
+        raise ValueError(f"No configured control target for qubit {target!r}.")
+
+    system_id = exp.config_loader.system_id
+    source = (
+        Path(path)
+        if path is not None
+        else Path(CALIBRATION_DIR) / system_id / "f0g1_reset.yaml"
+    )
+    return backend, _load_reset_parameters(source, system_id, target)
+
+
 def prepare_f0g1_reset(
     exp: Experiment, target: str, *, path: Path | str | None = None
 ) -> PulseSchedule:
@@ -256,30 +291,9 @@ def prepare_f0g1_reset(
     `register_custom_target()`. For automatic shot insertion, pass the returned
     schedule to `exp.register_reset_schedule(target, schedule)`.
     """
-    backend = exp.backend_controller
-    if not isinstance(backend, Quel3BackendController):
-        raise TypeError("f0g1 reset requires a QuEL-3 backend.")
-    if not exp.is_connected():
-        raise RuntimeError(
-            "Connect and configure the QuEL-3 experiment before preparing f0g1 reset."
-        )
-    if target not in exp.qubit_labels or target not in exp.targets:
-        raise ValueError(f"No configured control target for qubit {target!r}.")
-
-    system_id = exp.config_loader.system_id
-    source = (
-        Path(path)
-        if path is not None
-        else Path(CALIBRATION_DIR) / system_id / "f0g1_reset.yaml"
-    )
-    parameters = _load_reset_parameters(source, system_id, target)
+    backend, parameters = _load_configured_reset(exp, target, path)
     schedule = _build_reset_schedule(
         target, parameters, exp.ctx.measurement.sampling_period
     )
-    frequencies = {
-        label: frequency
-        for label, frequency in schedule.get_frequencies().items()
-        if frequency is not None
-    }
-    _prepare_reset_targets(exp, backend, target, frequencies)
+    _prepare_reset_targets(exp, backend, target, schedule)
     return schedule
