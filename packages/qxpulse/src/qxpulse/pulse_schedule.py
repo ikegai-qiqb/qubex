@@ -1041,6 +1041,34 @@ class PulseSchedule:
         )
 
 
+def parallel_reset_schedules(resets: Collection[PulseSchedule]) -> PulseSchedule:
+    """
+    Combine aligned reset blocks on disjoint channels with a common end time.
+
+    The result preserves channel metadata and each block's post-drive wait.
+    All sampled waveforms must share a sampling period.
+    """
+    period = _common_sampling_period(resets)
+    durations = [_aligned_block_duration(reset, "reset", period) for reset in resets]
+    duration = max(durations, default=0.0)
+    result = PulseSchedule()
+    for reset, block_duration in zip(resets, durations, strict=True):
+        for label, source in reset._channels.items():
+            if label in result._channels:
+                raise ValueError(f"Parallel reset blocks share channel {label!r}.")
+            channel = _merge_channel_metadata(label, source, None)
+            channel.sequence._sampling_period = period
+            result._channels[label] = channel
+            if block_duration < duration:
+                result.add(
+                    label,
+                    Blank(duration=duration - block_duration, sampling_period=period),
+                )
+            result.add(label, _copy_sequence_on_grid(source.sequence, period))
+    result._global_offset = result.duration
+    return result
+
+
 def prepend_reset(body: PulseSchedule, *, reset: PulseSchedule) -> PulseSchedule:
     """
     Place a reset block before an experiment pulse schedule.
@@ -1077,16 +1105,7 @@ def prepend_reset(body: PulseSchedule, *, reset: PulseSchedule) -> PulseSchedule
     >>> schedule.length
     2
     """
-    periods = {
-        period
-        for block in (reset, body)
-        for channel in block._channels.values()
-        for period in _sampled_periods(channel.sequence)
-    }
-    period = next(iter(periods), Waveform.SAMPLING_PERIOD)
-    if len(periods) > 1 or not math.isfinite(period) or period <= 0:
-        raise ValueError("Reset and body must use a common positive sampling period.")
-
+    period = _common_sampling_period((reset, body))
     reset_duration = _aligned_block_duration(reset, "reset", period)
     body_duration = _aligned_block_duration(body, "body", period)
     labels = dict.fromkeys([*body.labels, *reset.labels])
@@ -1109,15 +1128,34 @@ def prepend_reset(body: PulseSchedule, *, reset: PulseSchedule) -> PulseSchedule
             (body_channel, body_duration),
         ):
             if source is not None:
-                sequence = source.sequence.copy()
-                sequence._sampling_period = period
-                sequence.reset_cached_duration()
-                result.add(label, sequence)
+                result.add(label, _copy_sequence_on_grid(source.sequence, period))
             elif duration:
                 result.add(label, Blank(duration=duration, sampling_period=period))
 
     result._global_offset = result.duration
     return result
+
+
+def _common_sampling_period(blocks: Collection[PulseSchedule]) -> float:
+    """Return the sampling period shared by all nonempty waveforms."""
+    periods = {
+        period
+        for block in blocks
+        for channel in block._channels.values()
+        for period in _sampled_periods(channel.sequence)
+    }
+    period = next(iter(periods), Waveform.SAMPLING_PERIOD)
+    if len(periods) > 1 or not math.isfinite(period) or period <= 0:
+        raise ValueError("Pulse blocks must use a common positive sampling period.")
+    return period
+
+
+def _copy_sequence_on_grid(sequence: PulseArray, period: float) -> PulseArray:
+    """Copy a sequence with its container timing bound to the waveform grid."""
+    copied = sequence.copy()
+    copied._sampling_period = period
+    copied.reset_cached_duration()
+    return copied
 
 
 def _sampled_periods(sequence: PulseArray) -> Iterator[float]:

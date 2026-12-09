@@ -86,6 +86,7 @@ class RegisteredResetSchedule:
 
     system: ExperimentSystem
     targets: dict[str, Target]
+    drive_ports: frozenset[tuple[str, int | tuple[int, int]]]
     schedule: PulseSchedule
 
 
@@ -229,7 +230,7 @@ class ExperimentContext:
         self._classifier_type: Final = classifier_type
         self._configuration_mode: Final = configuration_mode
         self._calibration_valid_days: Final = calibration_valid_days
-        self.reset_schedules: dict[str, RegisteredResetSchedule] = {}
+        self.reset_schedules: dict[frozenset[str], RegisteredResetSchedule] = {}
         self._measurement = Measurement(
             chip_id=resolved_chip_id,
             system_id=system_id,

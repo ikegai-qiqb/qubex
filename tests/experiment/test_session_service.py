@@ -50,7 +50,7 @@ class _ContextStub:
         self.configuration_mode: ConfigurationMode = "ge-cr-cr"
         self.box_ids = ["Q2A", "Q2B"]
         self.targets = {"Q00": object(), "RQ00": object()}
-        self.reset_schedules: dict[str, object] = {}
+        self.reset_schedules: dict[frozenset[str], object] = {}
         self.backend_controller = object()
         self.system_manager = system_manager
         self.measurement = measurement
@@ -187,7 +187,7 @@ def test_configure_uses_system_manager_and_sync_hook(monkeypatch) -> None:
         experiment_context=cast(ExperimentContext, context),
     )
 
-    context.reset_schedules["Q00"] = object()
+    context.reset_schedules[frozenset({"Q00"})] = object()
     service.configure(box_ids="Q2A", exclude="Q00", mode=None)
 
     assert not context.reset_schedules

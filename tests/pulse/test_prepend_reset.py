@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from qxpulse.pulse_schedule import parallel_reset_schedules
 
 from qubex.pulse import (
     Arbitrary,
@@ -176,3 +177,44 @@ def test_prepend_reset_supports_zero_duration_blocks():
     assert empty_reset.get_sampled_sequence("reset-tone") == pytest.approx(
         [0.2], abs=1e-12
     )
+
+
+def test_parallel_resets_align_ends_and_keep_channel_metadata(monkeypatch):
+    """Parallel reset timing follows the samples and preserves channel metadata."""
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 2.0)
+    short = PulseSchedule(
+        [PulseChannel("short", frequency=4.2, target="Q01", frame="ef")]
+    )
+    short.add("short", Arbitrary([0.1], sampling_period=0.4))
+    long = PulseSchedule()
+    long.add("long", Arbitrary([0.2, 0.3], sampling_period=0.4))
+    long.add("long", Blank(0.4, sampling_period=0.4))
+
+    combined = parallel_reset_schedules([short, long])
+    short.set_frequency("short", 4.3)
+
+    assert combined.duration == pytest.approx(1.2, abs=1e-12)
+    assert combined.get_sampled_sequence("short") == pytest.approx(
+        [0, 0, 0.1], abs=1e-12
+    )
+    assert combined.get_sampled_sequence("long") == pytest.approx(
+        [0.2, 0.3, 0], abs=1e-12
+    )
+    assert combined.get_frequency("short") == pytest.approx(4.2, abs=1e-12)
+    assert combined.get_target("short") == "Q01"
+    assert combined.get_frame("short") == "ef"
+
+
+@pytest.mark.parametrize(
+    ("label", "period", "message"),
+    [("Q00", 0.4, "Q00"), ("Q01", 0.8, "sampling period")],
+)
+def test_parallel_resets_reject_incompatible_schedules(label, period, message):
+    """Parallel reset blocks need distinct labels and a common sampling period."""
+    first = PulseSchedule()
+    first.add("Q00", Arbitrary([0.1], sampling_period=0.4))
+    second = PulseSchedule()
+    second.add(label, Arbitrary([0.2], sampling_period=period))
+
+    with pytest.raises(ValueError, match=message):
+        parallel_reset_schedules([first, second])

@@ -1431,23 +1431,39 @@ class Experiment:
             plot=plot,
         )
 
-    def register_reset_schedule(self, target: str, schedule: PulseSchedule) -> None:
+    def register_reset_schedule(
+        self, targets: str | Sequence[str], schedule: PulseSchedule
+    ) -> None:
         """
-        Register a verified single-qubit reset block for this session.
+        Register a verified reset block for a set of qubits in this session.
 
         Parameters
         ----------
-        target : str
-            Active qubit label for which the reset was verified.
+        targets : str or Sequence[str]
+            Active qubit label or distinct labels for which the reset was verified.
+            Label order does not affect registration or selection.
         schedule : PulseSchedule
             Reset drive and any post-drive wait on configured generator targets.
+            All waveforms must use the backend sampling period.
 
         Notes
         -----
-        Register after configuring the session. Reconfiguration, reload, and
-        disconnection clear the registration.
+        Register after configuring the session. A valid registration replaces
+        any previous block for the same qubit set. Reconfiguration, reload,
+        and disconnection clear all registrations.
         """
-        self.measurement_service.register_reset_schedule(target, schedule)
+        self.measurement_service.register_reset_schedule(targets, schedule)
+
+    def unregister_reset_schedule(self, targets: str | Sequence[str]) -> None:
+        """
+        Remove the reset registered for an exact qubit set, if present.
+
+        Parameters
+        ----------
+        targets : str or Sequence[str]
+            Active qubit label or distinct labels in the registered set.
+        """
+        self.measurement_service.unregister_reset_schedule(targets)
 
     @contextmanager
     def use_reset(self, policy: ResetPolicy) -> Iterator[None]:
@@ -1457,15 +1473,16 @@ class Experiment:
         Parameters
         ----------
         policy : {"off", "auto", "required"}
-            In supported single-qubit measurements, apply a registered reset
-            when available with `auto`, require one with `required`, or
-            disable reset with `off`.
+            Apply reset when all shot qubits are covered with `auto`, require
+            full coverage with `required`, or disable reset with `off`.
 
         Notes
         -----
         The policy applies to `measure`, `execute`, and the async measurement
         and sweep entry points, including experiment routines that use them.
-        An explicit `reset` argument on an async measurement takes precedence.
+        An exact qubit-set registration takes precedence over parallel
+        single-qubit resets. An explicit `reset` argument on an async
+        measurement takes precedence over this context.
 
         Examples
         --------

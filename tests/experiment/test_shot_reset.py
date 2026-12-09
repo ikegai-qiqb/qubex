@@ -39,11 +39,31 @@ def experiment(monkeypatch):
         label: SimpleNamespace(
             is_pump=label == "MUX00",
             is_read=label.startswith("R"),
-            is_2q=False,
+            is_2q=label in ("Q00-Q01", "Q00-CR"),
             frequency=4.1,
+            channel=SimpleNamespace(
+                port=SimpleNamespace(box_id="box", number=label.removeprefix("R")[:3])
+            ),
         )
-        for label in ("Q00", "Q01", "RQ00", "RQ01", "Q01-ef", "MUX00")
+        for label in (
+            "Q00",
+            "Q01",
+            "RQ00",
+            "RQ01",
+            "Q00-ef",
+            "Q01-ef",
+            "Q00-Q01",
+            "Q00-CR",
+            "MUX00",
+        )
     }
+    pairs = {"Q00-Q01": ("Q00", "Q01")}
+
+    def resolve_2q_qubits(label):
+        if label not in pairs:
+            raise ValueError(f"2Q target `{label}` is not registered.")
+        return pairs[label]
+
     builder = MeasurementScheduleBuilder(
         control_params=cast(
             Any, SimpleNamespace(readout_amplitude={}, get_pump_amplitude=lambda _: 0.1)
@@ -79,6 +99,11 @@ def experiment(monkeypatch):
     monkeypatch.setattr(
         MeasurementExecutionService, "schedule_builder", property(lambda _: builder)
     )
+    monkeypatch.setattr(
+        MeasurementExecutionService,
+        "sampling_period",
+        property(lambda _: builder.sampling_period),
+    )
     monkeypatch.setattr(measurement, "create_measurement_config", dict)
     monkeypatch.setattr(measurement, "run_measurement", run_measurement)
     monkeypatch.setattr(measurement, "run_sweep_measurement", run_sweep_measurement)
@@ -91,6 +116,7 @@ def experiment(monkeypatch):
         reset_schedules={},
         targets=targets,
         resolve_qubit_label=lambda label: label.removeprefix("R").split("-")[0],
+        resolve_2q_qubits=resolve_2q_qubits,
     )
     pulse_service = SimpleNamespace(
         readout_duration=2.0, readout_pre_margin=0.0, readout_post_margin=0.0
@@ -115,8 +141,8 @@ def _body(value: float = 0.3) -> PulseSchedule:
 def reset_schedule():
     """Create a reset drive with a wait and a blank on the body label."""
     reset = PulseSchedule()
-    reset.add("Q01-ef", Arbitrary([0.2]))
-    reset.add("Q01-ef", Blank(2.0))
+    reset.add("Q00-ef", Arbitrary([0.2]))
+    reset.add("Q00-ef", Blank(2.0))
     reset.add("Q00", Blank(4.0))
     return reset
 
@@ -127,7 +153,7 @@ def test_reset_prefix_applies_once_and_preserves_readout(
 ):
     """Each shot inserts the registered reset once, with the original captures and interval."""
     experiment.register_reset_schedule("Q00", reset_schedule)
-    reset_schedule.set_frequency("Q01-ef", 4.2)
+    reset_schedule.set_frequency("Q00-ef", 4.2)
 
     match entrypoint:
         case "single":
@@ -159,10 +185,10 @@ def test_reset_prefix_applies_once_and_preserves_readout(
         assert schedule.pulse_schedule.get_sampled_sequence("Q00") == pytest.approx(
             [0, 0, 0.3, 0]
         )
-        assert schedule.pulse_schedule.get_sampled_sequence("Q01-ef") == pytest.approx(
+        assert schedule.pulse_schedule.get_sampled_sequence("Q00-ef") == pytest.approx(
             [0.2, 0, 0, 0]
         )
-        assert schedule.pulse_schedule.get_frequency("Q01-ef") == 4.1
+        assert schedule.pulse_schedule.get_frequency("Q00-ef") == 4.1
         [capture] = schedule.capture_schedule.captures
         assert capture.channels == ["RQ00"]
         assert capture.start_time == pytest.approx(6.0)
@@ -190,16 +216,16 @@ def test_reset_scope_restores_nested_policy_after_exception(experiment, reset_sc
         return shot.pulse_schedule.labels
 
     def abort_measurement():
-        assert "Q01-ef" not in asyncio.run(measure_labels())
+        assert "Q00-ef" not in asyncio.run(measure_labels())
         raise RuntimeError("aborted")
 
     with experiment.use_reset("required"):
-        assert "Q01-ef" in asyncio.run(measure_labels())
+        assert "Q00-ef" in asyncio.run(measure_labels())
         with pytest.raises(RuntimeError, match="aborted"), experiment.use_reset("off"):
             abort_measurement()
-        assert "Q01-ef" in asyncio.run(measure_labels())
-        assert "Q01-ef" not in asyncio.run(measure_labels(reset="off"))
-    assert "Q01-ef" not in asyncio.run(measure_labels())
+        assert "Q00-ef" in asyncio.run(measure_labels())
+        assert "Q00-ef" not in asyncio.run(measure_labels(reset="off"))
+    assert "Q00-ef" not in asyncio.run(measure_labels())
 
 
 def test_reset_scope_is_local_to_its_experiment(experiment, reset_schedule):
@@ -216,7 +242,7 @@ def test_reset_scope_is_local_to_its_experiment(experiment, reset_schedule):
             tuple[MeasurementSchedule, object],
             asyncio.run(other.run_measurement(_body())),
         )
-    assert "Q01-ef" not in shot.pulse_schedule.labels
+    assert "Q00-ef" not in shot.pulse_schedule.labels
 
 
 def test_reset_policies_are_isolated_between_async_tasks(experiment, reset_schedule):
@@ -227,7 +253,7 @@ def test_reset_policies_are_isolated_between_async_tasks(experiment, reset_sched
         with experiment.use_reset(policy):
             await asyncio.sleep(0)
             shot, _ = await experiment.run_measurement(_body())
-            return "Q01-ef" in shot.pulse_schedule.labels
+            return "Q00-ef" in shot.pulse_schedule.labels
 
     async def measure_both():
         return await asyncio.gather(measure("required"), measure("off"))
@@ -261,7 +287,6 @@ def sync_sweep(experiment, monkeypatch, tmp_path):
 
     signal = SimpleNamespace(kerneled=0.2j)
     for name, value in {
-        "sampling_period": 2.0,
         "measurement_schedule_runner": SimpleNamespace(execute_sync=execute_sync),
         "measurement_config_factory": SimpleNamespace(create=dict),
         "system_manager": SimpleNamespace(rawdata_dir=tmp_path),
@@ -335,10 +360,10 @@ def test_t1_inherits_reset_in_each_sweep_mode(
     assert len(sync_sweep.shots) == 2
     assert len(sync_sweep.saved) == (2 if execution == "sequential" else 0)
     for shot, capture_start in zip(sync_sweep.shots, (10.0, 12.0), strict=True):
-        assert shot.pulse_schedule.get_sampled_sequence("Q01-ef")[0] == pytest.approx(
+        assert shot.pulse_schedule.get_sampled_sequence("Q00-ef")[0] == pytest.approx(
             0.2
         )
-        assert shot.pulse_schedule.get_pulse_ranges(["Q01-ef"])["Q01-ef"] == [range(1)]
+        assert shot.pulse_schedule.get_pulse_ranges(["Q00-ef"])["Q00-ef"] == [range(1)]
         [capture] = shot.capture_schedule.captures
         assert capture.channels == ["RQ00"]
         assert capture.start_time == pytest.approx(capture_start)
@@ -350,9 +375,9 @@ def test_sequential_sweep_preserves_preparation_and_checks_scoped_carrier(
     """Outer frequency overrides reach prefix validation without a second hardware scope."""
     experiment.register_reset_schedule("Q00", reset_schedule)
     with experiment.use_reset("required"):
-        with pytest.raises(ValueError, match="Q01-ef"):
+        with pytest.raises(ValueError, match="Q00-ef"):
             experiment.sweep_parameter(
-                _body, sweep_range=[0.3], frequencies={"Q01-ef": 4.2}, plot=False
+                _body, sweep_range=[0.3], frequencies={"Q00-ef": 4.2}, plot=False
             )
         assert not sync_sweep.shots
         experiment.sweep_parameter(
@@ -364,7 +389,7 @@ def test_sequential_sweep_preserves_preparation_and_checks_scoped_carrier(
             plot=False,
         )
 
-    assert sync_sweep.frequency_scopes == [{"Q01-ef": 4.2}, {"Q00": 4.2}]
+    assert sync_sweep.frequency_scopes == [{"Q00-ef": 4.2}, {"Q00": 4.2}]
     [shot] = sync_sweep.shots
     assert shot.pulse_schedule.get_sampled_sequence("Q00") == pytest.approx(
         [0, 0, 0.4, 0.3, 0.3, 0]
@@ -400,12 +425,12 @@ def test_reset_checks_frequency_overrides_from_an_enclosing_scope(
         return asyncio.run(experiment.run_measurement(_body()))
 
     with experiment.use_reset("required"):
-        with experiment.modified_frequencies({"Q01-ef": 4.2}):
-            with pytest.raises(ValueError, match="Q01-ef"):
+        with experiment.modified_frequencies({"Q00-ef": 4.2}):
+            with pytest.raises(ValueError, match="Q00-ef"):
                 measure()
-            with experiment.modified_frequencies({"Q01-ef": 4.1}):
+            with experiment.modified_frequencies({"Q00-ef": 4.1}):
                 measure()
-            with pytest.raises(ValueError, match="Q01-ef"):
+            with pytest.raises(ValueError, match="Q00-ef"):
                 measure()
         measure()
 
@@ -441,7 +466,7 @@ def test_reset_invalidates_registration_when_a_target_is_replaced(
     """Re-registering a reset channel invalidates the calibration using it."""
     experiment.register_reset_schedule("Q00", reset_schedule)
     targets = experiment.measurement_service.ctx.targets
-    targets["Q01-ef"] = targets["Q01"]
+    targets["Q00-ef"] = targets["Q01"]
 
     with pytest.raises(ValueError, match="Q00"):
         asyncio.run(experiment.run_measurement(_body(), reset="required"))
@@ -454,23 +479,198 @@ def test_reset_rejects_prebuilt_schedule(experiment):
         asyncio.run(experiment.run_measurement(schedule, reset="auto"))
 
 
-def test_reset_rejects_multi_qubit_body(experiment, reset_schedule):
-    """Single-qubit reset does not silently initialize only part of a multi-qubit shot."""
+def test_reset_requires_complete_coverage_for_a_multi_qubit_body(
+    experiment, reset_schedule
+):
+    """Auto skips a partially covered shot and required reports missing qubits."""
     experiment.register_reset_schedule("Q00", reset_schedule)
     body = _body()
-    body.add("Q01", Arbitrary([0.2]))
+    body.add("Q01", Blank(2.0))
 
-    with pytest.raises(ValueError, match="single-qubit"):
+    shot, _ = asyncio.run(experiment.run_measurement(body, reset="auto"))
+    assert "Q00-ef" not in shot.pulse_schedule.labels
+    with pytest.raises(ValueError, match="Q01"):
+        asyncio.run(experiment.run_measurement(body, reset="required"))
+
+
+def test_reset_prefers_exact_group_and_falls_back_after_unregister(
+    experiment, reset_schedule
+):
+    """Removing an exact group restores end-aligned singleton resets."""
+    short_reset = PulseSchedule()
+    short_reset.add("Q01-ef", Arbitrary([0.4]))
+    short_reset.set_frequency("Q01-ef", 3.9)
+    pair_reset = PulseSchedule()
+    pair_reset.add("Q00-Q01", Arbitrary([0.5]))
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    experiment.register_reset_schedule(("Q01",), short_reset)
+    experiment.register_reset_schedule(("Q01", "Q00"), pair_reset)
+    body = _body()
+    body.add("Q01", Arbitrary([0.3]))
+
+    exact, _ = asyncio.run(experiment.run_measurement(body, reset="required"))
+    experiment.unregister_reset_schedule(("Q00", "Q01"))
+    experiment.unregister_reset_schedule(("Q01", "Q00"))
+    combined, _ = asyncio.run(experiment.run_measurement(body, reset="required"))
+
+    assert "Q00-ef" not in exact.pulse_schedule.labels
+    assert exact.pulse_schedule.get_sampled_sequence("Q00-Q01") == pytest.approx(
+        [0.5, 0, 0], abs=1e-12
+    )
+    assert combined.pulse_schedule.get_sampled_sequence("Q00-ef") == pytest.approx(
+        [0.2, 0, 0, 0], abs=1e-12
+    )
+    assert combined.pulse_schedule.get_sampled_sequence("Q01-ef") == pytest.approx(
+        [0, 0.4, 0, 0], abs=1e-12
+    )
+    assert combined.pulse_schedule.get_sampled_sequence("Q01") == pytest.approx(
+        [0, 0, 0.3, 0], abs=1e-12
+    )
+    assert combined.pulse_schedule.get_frequency("Q01-ef") == pytest.approx(
+        3.9, abs=1e-12
+    )
+    assert (
+        [capture.channels for capture in exact.capture_schedule.captures]
+        == [capture.channels for capture in combined.capture_schedule.captures]
+        == [["RQ00"], ["RQ01"]]
+    )
+
+
+@pytest.mark.parametrize("policy", ["auto", "required"])
+def test_reset_rejects_unresolved_two_qubit_target(experiment, policy):
+    """Active reset requires both endpoints of a two-qubit target to be known."""
+    body = PulseSchedule()
+    body.add("Q00-CR", Arbitrary([0.3]))
+    with pytest.raises(ValueError, match="Q00-CR"):
+        asyncio.run(experiment.run_measurement(body, reset=policy))
+
+
+def test_two_qubit_channel_counts_both_endpoints(experiment):
+    """A shot with only a CR label selects the exact two-qubit reset."""
+    reset = PulseSchedule()
+    reset.add("Q01-ef", Arbitrary([0.4]))
+    experiment.register_reset_schedule(("Q00", "Q01"), reset)
+    body = PulseSchedule()
+    body.add("Q00-Q01", Arbitrary([0.3]))
+
+    shot, _ = asyncio.run(experiment.run_measurement(body, reset="required"))
+
+    assert shot.pulse_schedule.get_sampled_sequence("Q01-ef")[0] == pytest.approx(
+        0.4, abs=1e-12
+    )
+
+
+@pytest.mark.parametrize("entrypoint", ["measure", "execute"])
+def test_hardware_initialization_includes_both_qubits_of_a_reset_shot(
+    experiment, sync_sweep, monkeypatch, entrypoint
+):
+    """Hardware initialization includes both endpoints of an active 2Q reset shot."""
+    reset = PulseSchedule()
+    reset.add("Q01-ef", Arbitrary([0.4]))
+    experiment.register_reset_schedule(("Q00", "Q01"), reset)
+    body = PulseSchedule()
+    body.add("Q00-Q01", Arbitrary([0.3]))
+    initialized = []
+    monkeypatch.setattr(
+        experiment.ctx,
+        "reset_awg_and_capunits",
+        lambda *, qubits: initialized.append(set(qubits)),
+    )
+
+    with experiment.use_reset("required"):
+        if entrypoint == "measure":
+            experiment.measure(body, reset_awg_and_capunits=True)
+        else:
+            experiment.execute(
+                body, reset_awg_and_capunits=True, final_measurement=True
+            )
+
+    assert initialized == [{"Q00", "Q01"}]
+    assert len(sync_sweep.shots) == 1
+
+
+def test_parallel_reset_rejects_shared_physical_port(experiment, reset_schedule):
+    """Distinct drive aliases cannot share an output between parallel resets."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    targets = experiment.measurement_service.ctx.targets
+    targets["Q01-ef"].channel.port = targets["Q00-ef"].channel.port
+    short_reset = PulseSchedule()
+    short_reset.add("Q01-ef", Arbitrary([0.4]))
+    experiment.register_reset_schedule("Q01", short_reset)
+    body = _body()
+    body.add("Q01", Blank(2.0))
+
+    with pytest.raises(ValueError, match=r"port.*Q00.*Q01"):
         asyncio.run(experiment.run_measurement(body, reset="auto"))
+
+
+@pytest.mark.parametrize(
+    ("targets", "message"),
+    [((), "nonempty"), (("Q00", "Q00"), "distinct"), (("Q00", "Q02"), "Q02")],
+)
+def test_register_reset_rejects_invalid_qubit_sets(
+    experiment, reset_schedule, targets, message
+):
+    """Every reset registration key contains distinct active qubits."""
+    with pytest.raises(ValueError, match=message):
+        experiment.register_reset_schedule(targets, reset_schedule)
+
+
+@pytest.mark.parametrize("label", ["Q01-ef", "Q00-Q01"])
+def test_register_reset_rejects_drives_outside_its_qubits(experiment, label):
+    """A reset registration cannot drive another qubit."""
+    reset = PulseSchedule()
+    reset.add(label, Arbitrary([0.4]))
+    with pytest.raises(ValueError, match=label):
+        experiment.register_reset_schedule("Q00", reset)
+
+
+def test_reset_reregistration_replaces_only_after_validation(
+    experiment, reset_schedule
+):
+    """Singleton aliases address the same key and a failed overwrite keeps the reset."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    updated = PulseSchedule()
+    updated.add("Q00-ef", Arbitrary([0.4]))
+    experiment.register_reset_schedule(("Q00",), updated)
+    invalid = PulseSchedule()
+    invalid.add("Q01-ef", Arbitrary([0.5]))
+    with pytest.raises(ValueError, match="Q01-ef"):
+        experiment.register_reset_schedule("Q00", invalid)
+
+    shot, _ = asyncio.run(experiment.run_measurement(_body(), reset="required"))
+
+    assert shot.pulse_schedule.get_sampled_sequence("Q00-ef")[0] == pytest.approx(
+        0.4, abs=1e-12
+    )
+
+
+@pytest.mark.parametrize("periods", [(1.0,), (2.0, 1.0)])
+def test_reset_reregistration_rejects_wrong_sampling_period(
+    experiment, reset_schedule, periods
+):
+    """A reset built on a different or mixed sample grid cannot replace a usable one."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    invalid = PulseSchedule()
+    for period in periods:
+        invalid.add("Q00-ef", Arbitrary([0.5], sampling_period=period))
+
+    with pytest.raises(ValueError, match=r"Q00-ef.*sampling period"):
+        experiment.register_reset_schedule("Q00", invalid)
+    shot, _ = asyncio.run(experiment.run_measurement(_body(), reset="required"))
+
+    assert shot.pulse_schedule.get_sampled_sequence("Q00-ef")[0] == pytest.approx(
+        0.2, abs=1e-12
+    )
 
 
 def test_reset_rejects_an_override_of_its_carrier(experiment, reset_schedule):
     """An explicit frequency override cannot detune the registered reset drive."""
     experiment.register_reset_schedule("Q00", reset_schedule)
-    with pytest.raises(ValueError, match="Q01-ef"):
+    with pytest.raises(ValueError, match="Q00-ef"):
         asyncio.run(
             experiment.run_measurement(
-                _body(), reset="required", frequencies={"Q01-ef": 4.2}
+                _body(), reset="required", frequencies={"Q00-ef": 4.2}
             )
         )
 
@@ -485,10 +685,10 @@ def test_reset_accepts_its_carrier_in_mhz(experiment, reset_schedule):
     experiment.register_reset_schedule("Q00", reset_schedule)
     run, _ = asyncio.run(
         experiment.run_measurement(
-            _body(), reset="required", frequencies={"Q01-ef": 4100 * units.MHz}
+            _body(), reset="required", frequencies={"Q00-ef": 4100 * units.MHz}
         )
     )
-    assert run.pulse_schedule.get_frequency("Q01-ef") == pytest.approx(4.1, abs=1e-12)
+    assert run.pulse_schedule.get_frequency("Q00-ef") == pytest.approx(4.1, abs=1e-12)
 
 
 def test_reset_rejects_sharing_a_channel_with_an_automatic_pump(experiment):

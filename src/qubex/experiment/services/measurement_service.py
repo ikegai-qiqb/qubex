@@ -28,6 +28,7 @@ from qxpulse import (
     RampType,
     Waveform,
 )
+from qxpulse.pulse_schedule import parallel_reset_schedules
 from rich.console import Console
 from tqdm import tqdm
 
@@ -85,7 +86,7 @@ from qubex.measurement import (
     SweepValue,
 )
 from qubex.measurement.measurement_schedule_builder import CapturePlacement
-from qubex.system import TargetRegistry
+from qubex.system import Target, TargetRegistry
 from qubex.typing import (
     FrequencyLike,
     IQArray,
@@ -172,43 +173,99 @@ class MeasurementService:
             ]
         )
 
-    def register_reset_schedule(self, target: str, schedule: PulseSchedule) -> None:
-        """Register a copy of a verified reset block for an active qubit."""
-        if target not in self.ctx.qubit_labels:
-            raise ValueError(f"Unknown reset qubit {target!r}.")
+    def _normalize_reset_qubits(self, targets: str | Sequence[str]) -> frozenset[str]:
+        """Validate and normalize the labels of an exact reset registration."""
+        labels = (targets,) if isinstance(targets, str) else targets
+        qubits = frozenset(labels)
+        if not qubits or len(qubits) != len(labels):
+            raise ValueError("Reset targets must be a nonempty set of distinct qubits.")
+        unknown = qubits.difference(self.ctx.qubit_labels)
+        if unknown:
+            raise ValueError(f"Unknown reset qubits: {', '.join(sorted(unknown))}.")
+        return qubits
+
+    def _reset_channel_qubits(self, label: str, target: Target) -> tuple[str, ...]:
+        """Resolve every qubit associated with a reset or shot channel."""
+        if target.is_pump:
+            return ()
+        if target.is_2q:
+            return self.ctx.resolve_2q_qubits(label)
+        return (self.ctx.resolve_qubit_label(label),)
+
+    def _shot_qubits(
+        self, labels: Collection[str], targets: Mapping[str, Target]
+    ) -> frozenset[str]:
+        """Resolve the qubits participating in a shot with active reset."""
+        return frozenset(
+            qubit
+            for label in labels
+            for qubit in self._reset_channel_qubits(label, targets[label])
+        )
+
+    def register_reset_schedule(
+        self, targets: str | Sequence[str], schedule: PulseSchedule
+    ) -> None:
+        """Register a copy of a verified reset block for a qubit set."""
+        qubits = self._normalize_reset_qubits(targets)
         if not schedule.is_valid():
             raise ValueError("A reset schedule must have aligned pulse channels.")
 
         system = self.ctx.experiment_system
-        targets = self.ctx.targets
+        configured_targets = self.ctx.targets
+        sampling_period = self.ctx.measurement.sampling_period
+        stored = schedule.copy()
         reset_targets = {}
-        for label in schedule.labels:
-            channel_target = targets.get(label)
+        drive_ports = set()
+        for label, sequence in stored.get_sequences(copy=False).items():
+            channel_target = configured_targets.get(label)
             if channel_target is None:
                 raise ValueError(f"Unknown reset channel {label!r}.")
             if channel_target.is_read:
                 raise ValueError(f"Reset cannot drive readout channel {label!r}.")
+            if not qubits.issuperset(self._reset_channel_qubits(label, channel_target)):
+                raise ValueError(
+                    f"Reset channel {label!r} is outside the registered qubits "
+                    f"{', '.join(sorted(qubits))}."
+                )
             reset_targets[label] = channel_target
 
-        drives = [
-            label
-            for label, ranges in schedule.get_pulse_ranges().items()
-            if any(ranges)
-        ]
-        if not drives:
-            raise ValueError("A reset schedule must contain a drive pulse.")
-
-        stored = schedule.copy()
-        for label in drives:
+            waveforms = [
+                waveform
+                for waveform in sequence.get_flattened_waveforms(
+                    apply_frame_shifts=False
+                )
+                if waveform.length
+            ]
+            if any(
+                waveform.sampling_period != sampling_period for waveform in waveforms
+            ):
+                raise ValueError(
+                    f"Reset channel {label!r} must use the backend sampling period "
+                    f"({sampling_period} ns)."
+                )
+            if all(isinstance(waveform, Blank) for waveform in waveforms):
+                continue
             frequency = stored.get_frequency(label)
             if frequency is None:
-                frequency = targets[label].frequency
+                frequency = channel_target.frequency
             if not math.isfinite(frequency):
                 raise ValueError(f"Reset carrier for {label!r} must be finite.")
             stored.set_frequency(label, frequency)
-        self.ctx.reset_schedules[target] = RegisteredResetSchedule(
-            system=system, targets=reset_targets, schedule=stored
+            port = channel_target.channel.port
+            drive_ports.add((port.box_id, port.number))
+
+        if not drive_ports:
+            raise ValueError("A reset schedule must contain a drive pulse.")
+        self.ctx.reset_schedules[qubits] = RegisteredResetSchedule(
+            system=system,
+            targets=reset_targets,
+            drive_ports=frozenset(drive_ports),
+            schedule=stored,
         )
+
+    def unregister_reset_schedule(self, targets: str | Sequence[str]) -> None:
+        """Remove the reset for this exact qubit set, if registered."""
+        self.ctx.reset_schedules.pop(self._normalize_reset_qubits(targets), None)
 
     @contextmanager
     def use_reset(self, policy: ResetPolicy) -> Iterator[None]:
@@ -235,33 +292,68 @@ class MeasurementService:
         body: PulseSchedule | Mapping[str, object],
         reset: ResetPolicy,
     ) -> PulseSchedule | None:
-        """Select the registered reset block for the body qubit."""
+        """Select an exact reset or compose singleton resets for all shot qubits."""
         if reset == "off":
             return None
-        labels = body.labels if isinstance(body, PulseSchedule) else list(body)
+        labels = body.labels if isinstance(body, PulseSchedule) else body
         targets = self.ctx.targets
-        qubits: set[str] = set()
-        for label in labels:
-            target = targets[label]
-            if target.is_2q:
-                raise ValueError("Shot reset currently supports single-qubit bodies.")
-            if not target.is_pump:
-                qubits.add(self.ctx.resolve_qubit_label(label))
-        if len(qubits) != 1:
-            raise ValueError("Shot reset currently supports single-qubit bodies.")
+        qubits = self._shot_qubits(labels, targets)
+        if not qubits:
+            if reset == "required":
+                raise ValueError("Required shot reset needs at least one shot qubit.")
+            return None
 
-        qubit = next(iter(qubits))
-        registration = self.ctx.reset_schedules.get(qubit)
+        exact = self._find_reset_registration(qubits, targets)
+        if exact is not None:
+            return exact.schedule
+
+        single_resets = {}
+        missing = []
+        for qubit in sorted(qubits):
+            registration = self._find_reset_registration(frozenset({qubit}), targets)
+            if registration is None:
+                missing.append(qubit)
+            else:
+                single_resets[qubit] = registration
+        if missing:
+            if reset == "required":
+                raise ValueError(
+                    f"No reset schedule is registered for {', '.join(missing)}."
+                )
+            return None
+        return self._parallel_shot_prefix(single_resets)
+
+    def _find_reset_registration(
+        self, qubits: frozenset[str], targets: Mapping[str, Target]
+    ) -> RegisteredResetSchedule | None:
+        """Return the exact registration if its system and channels still match."""
+        registration = self.ctx.reset_schedules.get(qubits)
         if registration is not None:
             if registration.system is self.ctx.experiment_system and all(
                 targets.get(label) is channel_target
                 for label, channel_target in registration.targets.items()
             ):
-                return registration.schedule
-            self.ctx.reset_schedules.pop(qubit, None)
-        if reset == "required":
-            raise ValueError(f"No reset schedule is registered for {qubit!r}.")
+                return registration
+            self.ctx.reset_schedules.pop(qubits, None)
         return None
+
+    @staticmethod
+    def _parallel_shot_prefix(
+        resets: Mapping[str, RegisteredResetSchedule],
+    ) -> PulseSchedule:
+        """Combine the resets after checking that their physical outputs are disjoint."""
+        port_owners = {}
+        for qubit, registration in resets.items():
+            for port in registration.drive_ports:
+                previous = port_owners.setdefault(port, qubit)
+                if previous != qubit:
+                    raise ValueError(
+                        f"Parallel resets share output port {port!r} "
+                        f"between {previous!r} and {qubit!r}."
+                    )
+        return parallel_reset_schedules(
+            [registration.schedule for registration in resets.values()]
+        )
 
     def _shot_frequency_overrides(
         self, body: PulseSchedule | Mapping[str, object], prefix: PulseSchedule
@@ -835,10 +927,7 @@ class MeasurementService:
 
         shot_prefix = self._resolve_shot_prefix(schedule, self._resolve_reset_policy())
         if reset_awg_and_capunits:
-            qubits = {
-                self.ctx.resolve_qubit_label(target) for target in schedule.labels
-            }
-            self.ctx.reset_awg_and_capunits(qubits=qubits)
+            self._reset_shot_awg_and_capunits(schedule.labels, shot_prefix)
 
         readout_duration, readout_pre_margin, readout_post_margin = (
             self._resolve_readout_timing_defaults(
@@ -884,6 +973,17 @@ class MeasurementService:
             "shot_prefix": prefix,
             "frequencies": self._shot_frequency_overrides(body, prefix),
         }
+
+    def _reset_shot_awg_and_capunits(
+        self, labels: Collection[str], shot_prefix: PulseSchedule | None
+    ) -> None:
+        """Initialize all qubits involved when the shot has a reset prefix."""
+        qubits = (
+            self._shot_qubits(labels, self.ctx.targets)
+            if shot_prefix is not None
+            else {self.ctx.resolve_qubit_label(label) for label in labels}
+        )
+        self.ctx.reset_awg_and_capunits(qubits=qubits)
 
     def capture_loopback(
         self,
@@ -991,10 +1091,7 @@ class MeasurementService:
             measured_labels = (
                 waveforms.labels if isinstance(waveforms, PulseSchedule) else waveforms
             )
-            qubits = {
-                self.ctx.resolve_qubit_label(target) for target in measured_labels
-            }
-            self.ctx.reset_awg_and_capunits(qubits=qubits)
+            self._reset_shot_awg_and_capunits(measured_labels, shot_prefix)
 
         readout_duration, readout_pre_margin, readout_post_margin = (
             self._resolve_readout_timing_defaults(
