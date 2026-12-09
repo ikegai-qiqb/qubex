@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -76,8 +78,8 @@ class _ResetFile(BaseModel):
     data: dict[str, _ResetParameters]
 
 
-def _load_reset_parameters(path: Path, system_id: str, target: str) -> _ResetParameters:
-    """Validate the saved settings before touching any instruments."""
+def _read_reset_file(path: Path, system_id: str) -> _ResetFile:
+    """Load and validate the saved entries for this system."""
     try:
         document = _ResetFile.model_validate(
             yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -88,6 +90,12 @@ def _load_reset_parameters(path: Path, system_id: str, target: str) -> _ResetPar
         raise ValueError(
             f"f0g1 reset system_id in {path} is {document.system_id!r}, expected {system_id!r}."
         )
+    return document
+
+
+def _load_reset_parameters(path: Path, system_id: str, target: str) -> _ResetParameters:
+    """Read the saved settings for one qubit."""
+    document = _read_reset_file(path, system_id)
     if target not in document.data:
         raise ValueError(f"No f0g1 reset settings for {target!r} in {path}.")
     return document.data[target]
@@ -116,9 +124,9 @@ def _prepare_reset_targets(
     exp: Experiment,
     backend: Quel3BackendController,
     target: str,
-    schedule: PulseSchedule,
-) -> None:
-    """Deploy missing reset aliases on the configured qubit port."""
+    frequencies: Mapping[str, float | None],
+) -> dict[str, InstrumentSpec]:
+    """Deploy missing reset aliases and return their confirmed instruments."""
     targets = exp.experiment_system.gen_targets
     port = targets[target].channel.port
     if not isinstance(port.number, int):
@@ -130,7 +138,8 @@ def _prepare_reset_targets(
         spec.alias: spec for spec in backend.get_instrument_configuration().instruments
     }
     missing: dict[str, float] = {}
-    for label, frequency in schedule.get_frequencies().items():
+    confirmed: dict[str, InstrumentSpec] = {}
+    for label, frequency in frequencies.items():
         if frequency is None:
             continue
         registered = targets.get(label)
@@ -145,6 +154,7 @@ def _prepare_reset_targets(
         instrument = instruments.get(label)
         if instrument is not None:
             _validate_instrument(instrument, port_id, frequency)
+            confirmed[label] = instrument
         if registered is None or instrument is None:
             missing[label] = frequency
 
@@ -170,6 +180,8 @@ def _prepare_reset_targets(
                 f"QuEL-3 deployment did not confirm reset alias {label!r}."
             )
         _validate_instrument(instrument, port_id, frequency)
+        confirmed[label] = instrument
+    return confirmed
 
 
 def _grid_duration(name: str, duration: float, sampling_period: float) -> float:
@@ -211,40 +223,70 @@ def _build_reset_schedule(
         raise ValueError("ramp_duration_ns must span at least one sample.")
     if drive < 2 * ramp:
         raise ValueError("drive_duration_ns must cover two ramp_duration_ns intervals.")
-    tones = (
-        (f"{target}-f0g1", parameters.f0g1_amplitude, parameters.f0g1_frequency_ghz),
+    return _build_drive_block(
         (
-            f"{target}-ef-reset",
-            parameters.ef_reset_amplitude,
-            parameters.ef_reset_frequency_ghz,
+            _ResetTone(
+                f"{target}-f0g1",
+                parameters.f0g1_frequency_ghz,
+                parameters.f0g1_amplitude,
+            ),
+            _ResetTone(
+                f"{target}-ef-reset",
+                parameters.ef_reset_frequency_ghz,
+                parameters.ef_reset_amplitude,
+            ),
         ),
+        drive=drive,
+        ramp=ramp,
+        wait=wait,
+        sampling_period=sampling_period,
     )
+
+
+@dataclass(frozen=True)
+class _ResetTone:
+    """Describe one reset tone and its baseband offset from a fixed carrier."""
+
+    label: str
+    carrier_ghz: float
+    amplitude: float
+    detuning_ghz: float = 0.0
+
+
+def _build_drive_block(
+    tones: Sequence[_ResetTone],
+    *,
+    drive: float,
+    ramp: float,
+    wait: float,
+    sampling_period: float,
+) -> PulseSchedule:
+    """Build simultaneous tones on prevalidated timings and add a common wait."""
     channels = [
-        PulseChannel(label, sequence=PulseArray(sampling_period=sampling_period))
-        for label, _, _ in tones
+        PulseChannel(tone.label, sequence=PulseArray(sampling_period=sampling_period))
+        for tone in tones
     ]
     with PulseSchedule(channels) as schedule:
-        for label, amplitude, frequency in tones:
-            schedule.add(
-                label,
-                FlatTop(
-                    duration=drive,
-                    tau=ramp,
-                    amplitude=amplitude,
-                    type="RaisedCosine",
-                    sampling_period=sampling_period,
-                ),
-            )
+        for tone in tones:
+            if drive:
+                schedule.add(
+                    tone.label,
+                    FlatTop(
+                        duration=drive,
+                        tau=ramp,
+                        amplitude=tone.amplitude,
+                        type="RaisedCosine",
+                        sampling_period=sampling_period,
+                    ).detuned(tone.detuning_ghz),
+                )
             if wait:
-                schedule.add(label, Blank(wait, sampling_period=sampling_period))
-            schedule.set_frequency(label, frequency)
+                schedule.add(tone.label, Blank(wait, sampling_period=sampling_period))
+            schedule.set_frequency(tone.label, tone.carrier_ghz)
     return schedule
 
 
-def _load_configured_reset(
-    exp: Experiment, target: str, path: Path | str | None
-) -> tuple[Quel3BackendController, _ResetParameters]:
-    """Resolve the backend and saved settings for an active QuEL-3 target."""
+def _configured_backend(exp: Experiment, target: str) -> Quel3BackendController:
+    """Require a connected QuEL-3 session and an active control target."""
     backend = exp.backend_controller
     if not isinstance(backend, Quel3BackendController):
         raise TypeError("f0g1 reset requires a QuEL-3 backend.")
@@ -254,14 +296,47 @@ def _load_configured_reset(
         )
     if target not in exp.qubit_labels or target not in exp.targets:
         raise ValueError(f"No configured control target for qubit {target!r}.")
+    return backend
 
-    system_id = exp.config_loader.system_id
-    source = (
+
+def _reset_path(exp: Experiment, path: Path | str | None) -> Path:
+    """Resolve the local reset calibration path."""
+    return (
         Path(path)
         if path is not None
-        else Path(CALIBRATION_DIR) / system_id / "f0g1_reset.yaml"
+        else Path(CALIBRATION_DIR) / exp.config_loader.system_id / "f0g1_reset.yaml"
     )
-    return backend, _load_reset_parameters(source, system_id, target)
+
+
+def _load_configured_reset(
+    exp: Experiment, target: str, path: Path | str | None
+) -> tuple[Quel3BackendController, _ResetParameters]:
+    """Resolve the backend and saved settings for an active QuEL-3 target."""
+    backend = _configured_backend(exp, target)
+    return backend, _load_reset_parameters(
+        _reset_path(exp, path), exp.config_loader.system_id, target
+    )
+
+
+def _preparations(exp: Experiment, target: str) -> dict[str, PulseSchedule]:
+    """Prepare g, e, and f with the calibrated GE and EF pi pulses."""
+    ge = exp.ctx.resolve_ge_label(target)
+    ef = exp.ctx.resolve_ef_label(target)
+    ground = PulseSchedule([ge, ef])
+    with ground.copy() as excited:
+        excited.add(ge, exp.pulse.x180(ge))
+    with excited.copy() as second_excited:
+        second_excited.add(ef, exp.pulse.x180(ef))
+    return {"g": ground, "e": excited, "f": second_excited}
+
+
+def _append_reset(preparation: PulseSchedule, reset: PulseSchedule) -> PulseSchedule:
+    """Place the reset after preparation and preserve the reset-tone carriers."""
+    with preparation.copy() as schedule:
+        schedule.barrier()
+        schedule.call(reset)
+        schedule.set_frequencies(reset.get_frequencies())
+    return schedule
 
 
 def prepare_f0g1_reset(
@@ -295,5 +370,5 @@ def prepare_f0g1_reset(
     schedule = _build_reset_schedule(
         target, parameters, exp.ctx.measurement.sampling_period
     )
-    _prepare_reset_targets(exp, backend, target, schedule)
+    _prepare_reset_targets(exp, backend, target, schedule.get_frequencies())
     return schedule

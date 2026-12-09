@@ -1,0 +1,333 @@
+"""Exercise the staged f0g1 calibration with synthetic population measurements."""
+
+import os
+import stat
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import plotly.graph_objects as go
+import pytest
+import yaml
+from qxpulse import Arbitrary, Waveform
+
+from qubex import contrib
+from qubex.backend.quel3 import Quel3BackendController
+from qubex.backend.quel3.models import InstrumentConfiguration, InstrumentSpec
+from qubex.contrib.experiment._f0g1_reset import calibration as module
+from qubex.contrib.experiment._f0g1_reset._calibration_analysis import (
+    _gaussian_center,
+    _Sweep,
+    _UnresolvedCalibration,
+)
+from qubex.contrib.experiment.f0g1_reset import (
+    calibrate_f0g1_drive,
+    calibrate_f0g1_reset,
+    prepare_f0g1_reset,
+)
+from qubex.contrib.experiment.gef_population_estimation import GefPopulationCalibration
+from qubex.experiment.models.result import Result
+
+
+@pytest.fixture
+def session(monkeypatch):
+    """Monitor real schedule construction, scoped reset, and fake GEF acquisition."""
+    target = "Q064"
+    f0g1, ef = f"{target}-f0g1", f"{target}-ef-reset"
+    ge_label, ef_label, read_label = target, f"{target}-ef", f"R{target}"
+    period = 0.4
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", period)
+    port = SimpleNamespace(box_id="quel3-test", number=16)
+    targets = {
+        ge_label: SimpleNamespace(frequency=4.0, channel=SimpleNamespace(port=port)),
+        ef_label: SimpleNamespace(frequency=3.8),
+        read_label: SimpleNamespace(frequency=6.15),
+    }
+    instruments = {}
+    backend = object.__new__(Quel3BackendController)
+    monkeypatch.setattr(
+        backend,
+        "get_instrument_configuration",
+        lambda: InstrumentConfiguration(instruments=tuple(instruments.values())),
+    )
+    calibration = {
+        target: GefPopulationCalibration(target, np.zeros((3, 5)), {}, {}, 16.0)
+    }
+    state = SimpleNamespace(
+        batches=[],
+        no_ef_peak=False,
+        maximum_rabi_ghz=0.5,
+        ef_coarse_center=3.7890,
+    )
+    monkeypatch.setattr(
+        Quel3BackendController,
+        "instrument_sampling_periods_fs",
+        property(lambda _: dict.fromkeys(instruments, round(period * 1e6))),
+    )
+
+    def register_custom_target(*, label, frequency, box_id, port_number, **kwargs):
+        instruments[label] = InstrumentSpec(
+            alias=label,
+            port_id=f"{box_id}:tx_p{port_number:02d}",
+            role="TRANSMITTER",
+            frequency_range_min_hz=(frequency - 0.1) * 1e9,
+            frequency_range_max_hz=(frequency + 0.1) * 1e9,
+        )
+        targets[label] = SimpleNamespace(
+            qubit=kwargs["qubit_label"],
+            type=kwargs["target_type"],
+            channel=SimpleNamespace(port=port),
+        )
+
+    exp = SimpleNamespace(
+        backend_controller=backend,
+        config_loader=SimpleNamespace(system_id="144Qv3-quel3"),
+        experiment_system=SimpleNamespace(gen_targets=targets),
+        targets=targets,
+        qubit_labels=[target],
+        is_connected=lambda: True,
+        ctx=SimpleNamespace(
+            measurement=SimpleNamespace(sampling_period=period),
+            experiment_system=SimpleNamespace(measurement_defaults=None),
+            resolve_ge_label=lambda _: ge_label,
+            resolve_ef_label=lambda _: ef_label,
+            resolve_read_label=lambda _: read_label,
+        ),
+        pulse=SimpleNamespace(x180=lambda _: Arbitrary(np.full(20, 0.15))),
+        register_custom_target=register_custom_target,
+        calc_control_amplitude=lambda _, rabi_rate: rabi_rate / state.maximum_rabi_ghz,
+        policy="required",
+    )
+
+    @contextmanager
+    def use_reset(policy):
+        previous, exp.policy = exp.policy, policy
+        try:
+            yield
+        finally:
+            exp.policy = previous
+
+    def tone(schedule, label):
+        ranges = schedule.get_pulse_ranges().get(label, [])
+        if not ranges:
+            return 0.0, 0.0, 0.0
+        samples = schedule.get_sampled_sequence(label)[ranges[0].start : ranges[0].stop]
+        # Qubex I/Q modulation convention, using interior nonzero samples.
+        offset = -np.angle(samples[2] / samples[1]) / (2 * np.pi * period)
+        return (
+            schedule.get_frequency(label) + offset,
+            len(samples) * period,
+            float(np.abs(samples).max()),
+        )
+
+    def measure(experiment, *, targets, sequences, progress_label, **options):
+        assert experiment is exp
+        assert targets == [target]
+        assert exp.policy == "off"
+        state.batches.append((progress_label, sequences, options))
+        fits = {}
+        for name, schedule in sequences.items():
+            assert schedule.is_valid()
+            assert schedule.get_frequency(ef_label) is None
+            f, t, _ = tone(schedule, f0g1)
+            ef_frequency, ef_duration, _ = tone(schedule, ef)
+            if ef_duration:
+                coarse = "coarse" in progress_label
+                width = 0.009 if coarse else 0.00065
+                center = state.ef_coarse_center if coarse else 3.7886
+                peak = np.exp(-0.5 * ((ef_frequency - center) / width) ** 2)
+                if state.no_ef_peak and not coarse:
+                    peak = 0.0
+                pg, pe = 0.02 + 0.75 * peak, 0.93 - 0.78 * peak
+            else:
+                peak = np.exp(-0.5 * ((f - 1.6633) / 0.015) ** 2)
+                pg = 0.02 + 0.90 * (1 - np.exp(-t / 480)) * peak
+                pe = 0.02
+            fits[name] = {
+                target: SimpleNamespace(
+                    population=np.array([pg, pe, 1 - pg - pe]),
+                    population_standard_error=np.full(3, 0.004),
+                )
+            }
+        return Result(data={"fits": fits, "calibration": calibration})
+
+    def show(*args, **kwargs):
+        pytest.fail("plot=False should not display a figure")
+
+    exp.use_reset = use_reset
+    monkeypatch.setattr(module, "measure_gef_populations", measure)
+    monkeypatch.setattr(go.Figure, "show", show)
+    return SimpleNamespace(exp=exp, state=state, instruments=instruments, tone=tone)
+
+
+def test_full_calibration_saves_a_reusable_reset(session, monkeypatch, tmp_path):
+    """The two sweeps and decay fit produce one reusable version 1 reset entry."""
+    monkeypatch.chdir(tmp_path)
+    result = calibrate_f0g1_reset(session.exp, "Q064", plot=False)
+
+    assert result.data["success"] is True
+    assert session.exp.policy == "required"
+    batches = session.state.batches
+    assert [len(sequences) for _, sequences, _ in batches] == [21, 21, 6, 19, 33, 4]
+    assert batches[0][2]["calibration"] is None
+    assert all(options["calibration"] is not None for _, _, options in batches[1:])
+    assert all(options["n_shots"] == 2048 for _, _, options in batches)
+    assert batches[0][2]["calibration_n_shots"] == 8192
+    assert result.get_figure("ef_frequency").data
+    path = Path(".calibration/144Qv3-quel3/f0g1_reset.yaml")
+    saved = yaml.safe_load(path.read_text())["data"]["Q064"]
+    assert saved["f0g1_frequency_ghz"] == pytest.approx(1.6633, abs=0.00015)
+    assert saved["ef_reset_frequency_ghz"] == pytest.approx(3.7886, abs=0.00006)
+    assert saved["ef_reset_amplitude"] == pytest.approx(1 / (4 * np.pi * 480 * 0.5))
+    assert saved["drive_duration_ns"] == pytest.approx(9600, abs=0.4)
+    assert saved["calibrated_at"].endswith("+00:00")
+    assert prepare_f0g1_reset(session.exp, "Q064").is_valid()
+    first_sweep = list(batches[0][1].values())
+    assert all(
+        schedule.get_frequency("Q064-f0g1") == pytest.approx(1.65)
+        for schedule in first_sweep
+    )
+    assert session.tone(first_sweep[0], "Q064-f0g1")[0] == pytest.approx(1.59)
+    assert session.tone(first_sweep[-1], "Q064-f0g1")[0] == pytest.approx(1.71)
+    assert session.tone(first_sweep[0], "Q064-f0g1")[1] == pytest.approx(512)
+    assert session.tone(batches[1][1]["0"], "Q064-f0g1")[1] < 512
+    assert session.tone(batches[3][1]["0"], "Q064-ef-reset")[1] == pytest.approx(2400)
+    assert session.tone(batches[4][1]["0"], "Q064-ef-reset")[1] == pytest.approx(2400)
+
+
+def test_ef_failure_returns_figures_and_can_be_retried(session, tmp_path):
+    """An unresolved ef peak leaves the YAML intact and the single tone reusable."""
+    path = tmp_path / "reset.yaml"
+    session.state.no_ef_peak = True
+    failed = calibrate_f0g1_reset(session.exp, "Q064", path=path, plot=False)
+    assert failed.data["success"] is False
+    assert failed.data["failed_stage"] == "ef_fine"
+    assert failed.get_figure("ef_frequency").data
+    assert not path.exists()
+
+    drive = failed.data["f0g1_calibration"]
+    assert isinstance(drive, module.F0G1DriveCalibration)
+    entry = {
+        "f0g1_amplitude": 0.8,
+        "ef_reset_amplitude": 0.01,
+        "f0g1_frequency_ghz": 1.65,
+        "ef_reset_frequency_ghz": 3.8,
+        "drive_duration_ns": 4000,
+        "ramp_duration_ns": 16,
+        "wait_duration_ns": 256,
+        "calibrated_at": "2026-12-08T05:00:00Z",
+    }
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "system_id": "144Qv3-quel3",
+                "data": {"Q063": entry},
+            }
+        )
+    )
+    if os.name == "posix":
+        path.chmod(0o640)
+    session.state.batches.clear()
+    session.state.no_ef_peak = False
+    result = calibrate_f0g1_reset(
+        session.exp,
+        "Q064",
+        f0g1_calibration=drive,
+        path=path,
+        plot=False,
+        calibration_n_shots=1,
+    )
+    assert result.data["success"] is True
+    assert all(label.startswith("ef ") for label, _, _ in session.state.batches)
+    assert all(
+        options["calibration"] is drive.calibration
+        for _, _, options in session.state.batches
+    )
+    assert yaml.safe_load(path.read_text())["data"]["Q063"] == entry
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o640
+
+
+def test_ef_fine_sweep_outside_band_can_resume(session, tmp_path):
+    """An ef sweep derived outside the band returns the reusable drive and coarse figure."""
+    session.state.ef_coarse_center = 3.896
+    path = tmp_path / "reset.yaml"
+    result = calibrate_f0g1_reset(
+        session.exp,
+        "Q064",
+        path=path,
+        ef_coarse_offsets_ghz=[0.084, 0.088, 0.092, 0.096, 0.099],
+        ef_fine_offsets_ghz=[-0.004, -0.002, 0, 0.002, 0.004, 0.008],
+        plot=False,
+    )
+
+    assert result.data["failed_stage"] == "ef_fine"
+    drive = result.data["f0g1_calibration"]
+    assert isinstance(drive, module.F0G1DriveCalibration)
+    assert drive.success
+    assert result.get_figure("ef_frequency").data
+    assert all(label != "ef fine" for label, _, _ in session.state.batches)
+    assert not path.exists()
+
+
+def test_fine_duration_rounding_respects_user_bounds(session):
+    """The fine acquisition stays below an upper bound between samples."""
+    result = calibrate_f0g1_drive(
+        session.exp, "Q064", f0g1_fine_duration_bounds_ns=(128, 200.1), plot=False
+    )
+
+    assert result.sweeps["f0g1_fine"].drive_duration_ns == pytest.approx(200.0)
+
+
+def test_impossible_fine_duration_bounds_fail_before_measuring(session):
+    """A duration interval with no sample-grid point fails before any acquisition."""
+    with pytest.raises(ValueError, match="sample grid"):
+        calibrate_f0g1_drive(
+            session.exp,
+            "Q064",
+            f0g1_fine_duration_bounds_ns=(200.01, 200.39),
+            plot=False,
+        )
+    assert not session.state.batches
+
+
+def test_gaussian_center_requires_data_on_both_flanks():
+    """A peak concentrated in one frequency bin cannot yield a calibrated center."""
+    frequencies = 3.8 + np.linspace(-0.004, 0.004, 33)
+    ground = 0.02 + 0.75 * np.exp(-0.5 * ((frequencies - 3.8) / 0.00004) ** 2)
+    sweep = _Sweep(
+        frequencies, np.tile(ground[:, None], (1, 3)), np.full((33, 3), 0.004), "GHz"
+    )
+    with pytest.raises(_UnresolvedCalibration, match="flanks"):
+        _gaussian_center(sweep, 16)
+
+
+def test_calibration_caps_coarse_ef_amplitude(session, tmp_path):
+    """Record requested and effective probe settings at the common port limit."""
+    session.state.maximum_rabi_ghz = 0.05
+    result = calibrate_f0g1_reset(
+        session.exp, "Q064", path=tmp_path / "reset.yaml", plot=False
+    )
+    settings = result.data["ef_amplitudes"]
+    assert isinstance(settings, dict)
+    assert settings["coarse_requested"] == pytest.approx(0.08)
+    assert settings["coarse_applied"] == pytest.approx(0.05)
+    coarse = session.state.batches[3][1]["0"]
+    assert session.tone(coarse, "Q064-ef-reset")[2] == pytest.approx(0.05)
+
+
+def test_invalid_sweep_band_is_rejected_before_acquisition(session):
+    """A sweep outside the deployed band cannot reach the GEF measurement layer."""
+    with pytest.raises(ValueError, match=r"Q064-f0g1.*range"):
+        calibrate_f0g1_drive(
+            session.exp, "Q064", f0g1_coarse_offsets_ghz=[-0.12, 0.0, 0.06], plot=False
+        )
+    assert not session.state.batches
+
+
+def test_calibration_functions_are_exported():
+    """Expose calibration from the existing contrib entry point."""
+    assert contrib.calibrate_f0g1_drive is calibrate_f0g1_drive
+    assert contrib.calibrate_f0g1_reset is calibrate_f0g1_reset

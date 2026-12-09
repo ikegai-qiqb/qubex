@@ -31,9 +31,11 @@ from qubex.experiment import Experiment
 from qubex.experiment.models.result import Result
 
 from .pulses import (
+    _append_reset,
     _build_reset_schedule,
     _grid_duration,
     _load_configured_reset,
+    _preparations,
     _prepare_reset_targets,
 )
 
@@ -66,27 +68,6 @@ def _drive_durations(
         samples *= 2
     durations.append(last)
     return np.asarray(durations, dtype=np.float64) * sampling_period
-
-
-def _preparations(exp: Experiment, target: str) -> dict[str, PulseSchedule]:
-    """Prepare G, E, and F with the usual calibrated GE and EF pi pulses."""
-    ge = exp.ctx.resolve_ge_label(target)
-    ef = exp.ctx.resolve_ef_label(target)
-    ground = PulseSchedule([ge, ef])
-    with ground.copy() as excited:
-        excited.add(ge, exp.pulse.x180(ge))
-    with excited.copy() as second_excited:
-        second_excited.add(ef, exp.pulse.x180(ef))
-    return dict(zip(_STATES, (ground, excited, second_excited), strict=True))
-
-
-def _append_reset(preparation: PulseSchedule, reset: PulseSchedule) -> PulseSchedule:
-    """Place the reset after preparation and carry the reset-tone carriers forward."""
-    with preparation.copy() as schedule:
-        schedule.barrier()
-        schedule.call(reset)
-        schedule.set_frequencies(reset.get_frequencies())
-    return schedule
 
 
 def _blank_reference(reset: PulseSchedule, sampling_period: float) -> PulseSchedule:
@@ -266,7 +247,7 @@ def evaluate_f0g1_reset(
         if reference is not None:
             final_schedules[f"{state}/off"] = _append_reset(prep, reference)
 
-    _prepare_reset_targets(exp, backend, target, endpoint)
+    _prepare_reset_targets(exp, backend, target, endpoint.get_frequencies())
     with exp.use_reset("off"):
         sweep = measure_gef_populations(
             exp,
