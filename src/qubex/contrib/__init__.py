@@ -34,7 +34,9 @@ from .experiment.f0g1_reset import (
     F0G1DriveCalibration,
     calibrate_f0g1_drive,
     calibrate_f0g1_reset,
+    evaluate_f0g1_pair_reset,
     evaluate_f0g1_reset,
+    prepare_f0g1_pair_reset,
     prepare_f0g1_reset,
 )
 from .experiment.gef_population_estimation import (
@@ -196,6 +198,7 @@ __all__ = [
     "estimate_fh_frequency_from_chevron_adaptive",
     "estimate_qubit_frequency_from_chevron",
     "estimate_qubit_frequency_from_chevron_adaptive",
+    "evaluate_f0g1_pair_reset",
     "evaluate_f0g1_reset",
     "fh_ramsey_experiment",
     "filtered_ckp_experiment",
@@ -235,6 +238,7 @@ __all__ = [
     "pb_experiment_1q",
     "pb_experiment_2q",
     "plot_cpmg_results",
+    "prepare_f0g1_pair_reset",
     "prepare_f0g1_reset",
     "purity_benchmarking",
     "purity_sequence_1q",
