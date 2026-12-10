@@ -1444,7 +1444,9 @@ class Experiment:
             Label order does not affect registration or selection.
         schedule : PulseSchedule
             Reset drive and any post-drive wait on configured generator targets.
-            All waveforms must use the backend sampling period.
+            All waveforms must use the backend sampling period. Each drive
+            inherits its configured carrier unless set in the schedule. Register
+            with an explicit carrier for a drive under a temporary override.
 
         Notes
         -----
@@ -1473,16 +1475,19 @@ class Experiment:
         Parameters
         ----------
         policy : {"off", "auto", "required"}
-            Apply reset when all shot qubits are covered with `auto`, require
-            full coverage with `required`, or disable reset with `off`.
+            Reset the registered shot qubits with `auto`, require full coverage
+            with `required`, or disable reset with `off`.
 
         Notes
         -----
         The policy applies to `measure`, `execute`, and the async measurement
         and sweep entry points, including experiment routines that use them.
-        An exact qubit-set registration takes precedence over parallel
-        single-qubit resets. An explicit `reset` argument on an async
-        measurement takes precedence over this context.
+        Reset selection uses the qubits in each shot. An exact registration
+        takes precedence over parallel single-qubit resets. An explicit `reset`
+        argument on an async measurement takes precedence over this context.
+        Qubit and resonator frequency scans, electrical delay measurement, noise
+        measurement, and loopback capture run without reset under `off` or
+        `auto` and raise `ValueError` under `required`.
 
         Examples
         --------
@@ -1552,8 +1557,7 @@ class Experiment:
         final_measurement : bool | None, optional
             Whether to append final readout pulses at schedule tail.
         reset : {"off", "auto", "required"} | None, optional
-            Prepend a registered reset for a single-qubit `PulseSchedule`.
-            `auto` uses a registration when available. `required` requires one.
+            Apply the shot reset policy described in `use_reset()` to a `PulseSchedule`.
             `None` inherits `use_reset()` and defaults to `off` outside a scope.
 
         Returns
@@ -5022,6 +5026,9 @@ class Experiment:
         frequency_width : float | None, optional
             Total width of the frequency sweep range in GHz. If None, uses 50
             MHz by default.
+        electrical_delay : float | None, optional
+            Electrical delay in ns. When using a required shot reset, measure
+            the delay with reset off and supply the result here.
         """
         return self.characterization_service.measure_reflection_coefficient(
             target=target,

@@ -309,7 +309,8 @@ class MeasurementScheduleBuilder:
                 )
             ):
                 raise ValueError(
-                    f"Frequency override conflicts with the shot prefix for {label!r}."
+                    f"Frequency override conflicts with the shot prefix for {label!r} "
+                    f"(reset {carrier} GHz, experiment {overrides[label]} GHz)."
                 )
 
         combined = prepend_reset(schedule, reset=prefix)

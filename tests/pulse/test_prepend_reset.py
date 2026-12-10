@@ -163,6 +163,42 @@ def test_prepend_reset_uses_waveform_length_for_the_block_boundary(monkeypatch, 
     assert schedule.get_sampled_sequence("Q00") == pytest.approx([0.1, 0], abs=1e-12)
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("call_block", [False, True])
+def test_composed_reset_keeps_its_grid_when_extending_the_schedule(
+    monkeypatch, parallel, call_block
+):
+    """Barriers and new channels follow the composition grid under a different default."""
+    monkeypatch.setattr(Waveform, "SAMPLING_PERIOD", 2.0)
+    reset = PulseSchedule()
+    reset.add("Q00", Arbitrary([0.1], sampling_period=0.4))
+    body = PulseSchedule()
+    body.add("Q01", Arbitrary([0.2], sampling_period=0.4))
+    schedule = (
+        parallel_reset_schedules([reset, body])
+        if parallel
+        else prepend_reset(body, reset=reset)
+    )
+    original_length = schedule.length
+
+    schedule.add("Q00", Arbitrary([0.3], sampling_period=0.4))
+    schedule.barrier()
+    waveform = Arbitrary([0.4], sampling_period=0.4)
+    if call_block:
+        additional = PulseSchedule()
+        additional.add("Q02", waveform)
+        schedule.call(additional)
+    else:
+        schedule.add("Q02", waveform)
+    schedule.barrier()
+
+    assert schedule.length == original_length + 2
+    assert schedule.get_sampled_sequence("Q02") == pytest.approx(
+        [0] * (original_length + 1) + [0.4]
+    )
+    assert schedule.get_sampled_sequence("Q01")[-2:] == pytest.approx([0, 0])
+
+
 def test_prepend_reset_supports_zero_duration_blocks():
     """A label-only body waits for reset and a label-free reset acts as an empty block."""
     body = PulseSchedule(["Q00"])

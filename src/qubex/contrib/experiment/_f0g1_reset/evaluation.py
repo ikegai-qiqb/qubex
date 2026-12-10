@@ -37,6 +37,7 @@ from .pulses import (
     _load_configured_reset,
     _preparations,
     _prepare_reset_targets,
+    _validate_diagnostic_carriers,
 )
 
 _STATES = ("g", "e", "f")
@@ -186,6 +187,8 @@ def evaluate_f0g1_reset(
     -----
     This function may deploy missing reset aliases. The GEF acquisition uses
     the explicitly constructed pulses under a local `use_reset("off")` scope.
+    Temporary frequency overrides on the calibrated GE, EF, or readout
+    channels raise an error.
     Analytic errors treat the GEF calibration as fixed.
     """
     n_shots = _resolve_shot_count(n_shots, name="n_shots", default=_DEFAULT_N_SHOTS)
@@ -212,6 +215,7 @@ def evaluate_f0g1_reset(
 
     backend, parameters = _load_configured_reset(exp, target, path)
     targets = [target]
+    _validate_diagnostic_carriers(exp, targets)
     if calibration is not None:
         calibration = _validate_calibration(targets, calibration)
         if final_n_bootstrap:

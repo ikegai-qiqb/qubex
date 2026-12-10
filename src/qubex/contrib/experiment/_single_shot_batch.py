@@ -6,11 +6,8 @@ from numbers import Integral
 import numpy as np
 from numpy.typing import NDArray
 
-from qubex.backend.quel1 import Quel1BackendController
 from qubex.core.async_bridge import get_shared_async_bridge
 from qubex.experiment import Experiment
-from qubex.measurement.models import MeasurementSchedule
-from qubex.measurement.models.capture_schedule import CaptureSchedule
 from qubex.pulse import PulseSchedule
 
 
@@ -39,7 +36,7 @@ def measure_single_shot_batch(
     n_shots
         Validated shot count, at least two for the contrib estimators.
     shot_interval
-        Validated positive interval in ns.
+        Validated nonnegative interval in ns.
     enable_tqdm
         Whether the underlying sweep displays its progress bar.
     capture_index
@@ -80,30 +77,9 @@ def measure_single_shot_batch(
         return []
     schedules = tuple(schedules)
 
-    def build_schedule(index: int) -> PulseSchedule | MeasurementSchedule:
-        pulse_schedule = schedules[index].copy()
-        if not final_capture_only or isinstance(
-            exp.backend_controller, Quel1BackendController
-        ):
-            return pulse_schedule
-        measurement = exp.build_measurement_schedule(
-            pulse_schedule, final_measurement=True
-        )
-        # Replace the model to avoid retaining the cached `channels` mapping.
-        return MeasurementSchedule(
-            pulse_schedule=measurement.pulse_schedule,
-            capture_schedule=CaptureSchedule(
-                captures=[
-                    windows[-1]
-                    for windows in measurement.capture_schedule.channels.values()
-                    if windows
-                ]
-            ),
-        )
-
     result = get_shared_async_bridge(key="experiment").run_without_timeout(
         lambda: exp.measurement_service.run_sweep_measurement(
-            lambda index: build_schedule(int(index)),
+            lambda index: schedules[int(index)].copy(),
             sweep_values=np.arange(len(schedules)),
             n_shots=n_shots,
             shot_interval=shot_interval,
@@ -111,6 +87,7 @@ def measure_single_shot_batch(
             time_integration=True,
             state_classification=False,
             final_measurement=True,
+            final_capture_only=final_capture_only,
             plot=False,
             enable_tqdm=enable_tqdm,
         ),

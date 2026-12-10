@@ -210,8 +210,8 @@ class PulseSchedule:
         >>> with PulseSchedule() as ps:
         ...     ps.add("Q01", FlatTop(duration=30, amplitude=1, tau=10))
         """
-        self._add_channels_if_not_exist([label])
-
+        sampling_period = obj.sampling_period if isinstance(obj, Waveform) else None
+        self._add_channels_if_not_exist([label], sampling_period=sampling_period)
         self._channels[label].sequence.add(obj)
 
         if isinstance(obj, Waveform):
@@ -246,7 +246,8 @@ class PulseSchedule:
         for label in labels:
             diff = self._max_offset(labels) - self._offsets[label]
             if diff > 0:
-                self.add(label, Blank(duration=diff))
+                period = self._channels[label].sequence.sampling_period
+                self.add(label, Blank(duration=diff, sampling_period=period))
 
     def call(
         self,
@@ -279,8 +280,12 @@ class PulseSchedule:
         if schedule == self:
             raise ValueError("Cannot call itself.")
 
-        self.barrier(schedule.labels)
         sequences = schedule.get_sequences(copy=copy)
+        for label, sequence in sequences.items():
+            self._add_channels_if_not_exist(
+                [label], sampling_period=sequence.sampling_period
+            )
+        self.barrier(schedule.labels)
         for label, sequence in sequences.items():
             self.add(label, sequence)
 
@@ -963,12 +968,22 @@ class PulseSchedule:
         """
         return self._offsets[label]
 
-    def _add_channels_if_not_exist(self, labels: list[str]):
+    def _add_channels_if_not_exist(
+        self, labels: list[str], *, sampling_period: float | None = None
+    ) -> None:
         for label in labels:
-            if label not in self.labels:
-                self._channels[label] = PulseChannel(label)
-                if self._global_offset > 0:
-                    self.add(label, Blank(duration=self._global_offset))
+            if label in self._channels:
+                continue
+            sequence = PulseArray(sampling_period=sampling_period)
+            self._channels[label] = PulseChannel(label, sequence=sequence)
+            if self._global_offset > 0:
+                self.add(
+                    label,
+                    Blank(
+                        duration=self._global_offset,
+                        sampling_period=sequence.sampling_period,
+                    ),
+                )
 
     def _max_offset(
         self,

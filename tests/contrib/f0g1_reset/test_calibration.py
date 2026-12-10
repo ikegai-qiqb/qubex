@@ -90,6 +90,7 @@ def session(monkeypatch):
         ctx=SimpleNamespace(
             measurement=SimpleNamespace(sampling_period=period),
             experiment_system=SimpleNamespace(measurement_defaults=None),
+            frequency_overrides={},
             resolve_ge_label=lambda _: ge_label,
             resolve_ef_label=lambda _: ef_label,
             resolve_read_label=lambda _: read_label,
@@ -159,6 +160,25 @@ def session(monkeypatch):
     monkeypatch.setattr(module, "measure_gef_populations", measure)
     monkeypatch.setattr(go.Figure, "show", show)
     return SimpleNamespace(exp=exp, state=state, instruments=instruments, tone=tone)
+
+
+@pytest.mark.parametrize("label", ["Q064", "Q064-ef", "RQ064"])
+@pytest.mark.parametrize("full_reset", [False, True])
+def test_calibration_rejects_temporary_carrier_overrides(
+    session, tmp_path, label, full_reset
+):
+    """Temporary carriers stop calibration before alias setup or acquisition."""
+    session.exp.ctx.frequency_overrides = {label: 4.2}
+    if full_reset:
+        calibrate = calibrate_f0g1_reset
+        options = {"path": tmp_path / "f0g1_reset.yaml"}
+    else:
+        calibrate = calibrate_f0g1_drive
+        options = {}
+    with pytest.raises(ValueError, match=rf"temporary.*{label}"):
+        calibrate(session.exp, "Q064", plot=False, **options)
+    assert not session.instruments
+    assert not session.state.batches
 
 
 def test_full_calibration_saves_a_reusable_reset(session, monkeypatch, tmp_path):

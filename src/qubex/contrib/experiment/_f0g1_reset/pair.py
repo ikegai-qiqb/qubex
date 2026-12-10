@@ -25,7 +25,13 @@ from qubex.contrib.experiment.gef_population_estimation import (
 )
 from qubex.experiment.models.result import Result
 
-from .pulses import _append_reset, _grid_duration, _preparations, prepare_f0g1_reset
+from .pulses import (
+    _append_reset,
+    _grid_duration,
+    _preparations,
+    _validate_diagnostic_carriers,
+    prepare_f0g1_reset,
+)
 
 if TYPE_CHECKING:
     from qubex.experiment import Experiment
@@ -238,31 +244,6 @@ def _residual_excitation_figure(
     return figure
 
 
-def _validate_evaluation_carriers(
-    exp: Experiment, control_qubit: str, target_qubit: str
-) -> None:
-    """Protect the calibrated gates and readout from a surrounding frequency scope."""
-    overrides = exp.ctx.frequency_overrides
-    if not overrides:
-        return
-
-    calibrated_channels = {f"{control_qubit}-{target_qubit}"}
-    for qubit in (control_qubit, target_qubit):
-        calibrated_channels.update(
-            (
-                exp.ctx.resolve_ge_label(qubit),
-                exp.ctx.resolve_ef_label(qubit),
-                exp.ctx.resolve_read_label(qubit),
-            )
-        )
-    conflicts = sorted(calibrated_channels.intersection(overrides))
-    if conflicts:
-        raise ValueError(
-            "Pair reset evaluation requires calibrated carriers. "
-            f"Remove temporary frequency overrides for {', '.join(conflicts)}."
-        )
-
-
 def evaluate_f0g1_pair_reset(
     exp: Experiment,
     control_qubit: str,
@@ -330,7 +311,9 @@ def evaluate_f0g1_pair_reset(
         if not isinstance(value, bool):
             raise TypeError(f"{option} must be boolean.")
 
-    _validate_evaluation_carriers(exp, control_qubit, target_qubit)
+    _validate_diagnostic_carriers(
+        exp, targets, extra_channels=(f"{control_qubit}-{target_qubit}",)
+    )
     preparations = _pair_preparations(exp, control_qubit, target_qubit)
     reset = prepare_f0g1_pair_reset(exp, control_qubit, target_qubit, path=path)
     sequences = {

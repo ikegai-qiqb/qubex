@@ -5,12 +5,16 @@ from contextlib import contextmanager, nullcontext
 from itertools import product
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 import tunits.units as units
 from qxpulse import Arbitrary, Blank, PulseSchedule, Waveform
 
 from qubex.analysis import FitResult, FitStatus, fitting
+from qubex.backend.quel1 import Quel1BackendController
+from qubex.backend.quel3 import Quel3BackendController
+from qubex.contrib.experiment._single_shot_batch import measure_single_shot_batch
 from qubex.experiment import Experiment
 from qubex.experiment.experiment_context import ExperimentContext
 from qubex.experiment.services.characterization_service import CharacterizationService
@@ -21,6 +25,7 @@ from qubex.measurement.measurement_constraint_profile import (
 )
 from qubex.measurement.measurement_result_converter import MeasurementResultConverter
 from qubex.measurement.measurement_schedule_builder import MeasurementScheduleBuilder
+from qubex.measurement.models.capture_schedule import Capture, CaptureSchedule
 from qubex.measurement.services.measurement_execution_service import (
     MeasurementExecutionService,
 )
@@ -412,6 +417,156 @@ def test_sequential_reset_keeps_unrelated_frequency_settings(
     assert sync_sweep.frequency_scopes == [{"Q01": 4.2}]
 
 
+@pytest.mark.parametrize("execution", ["sequential", "batch"])
+def test_sweep_initializes_both_endpoints_of_a_reset_shot(
+    experiment, sync_sweep, monkeypatch, execution
+):
+    """A CR-only sweep initializes both qubits while keeping its readout target."""
+    ctx = experiment.measurement_service.ctx
+    monkeypatch.setattr(ctx, "ordered_qubit_labels", lambda labels: ["Q00"])
+    initialize = Mock()
+    monkeypatch.setattr(ctx, "reset_awg_and_capunits", initialize)
+    reset = PulseSchedule()
+    reset.add("Q00-Q01", Arbitrary([0.2]))
+    experiment.register_reset_schedule(("Q00", "Q01"), reset)
+
+    def body(value):
+        schedule = PulseSchedule()
+        schedule.add("Q00-Q01", Arbitrary([value]))
+        return schedule
+
+    with experiment.use_reset("required"):
+        result = experiment.sweep_parameter(
+            body, sweep_range=[0.3, 0.4], sweep_execution=execution, plot=False
+        )
+
+    initialize.assert_called_once_with(qubits={"Q00", "Q01"})
+    assert list(result.data) == ["Q00"]
+    assert len(sync_sweep.shots) == 2
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+@pytest.mark.parametrize("override", [None, 4.3])
+def test_auto_without_reset_keeps_body_carrier(
+    experiment, sync_sweep, sequential, override
+):
+    """Auto without a registration preserves scheduled and explicit carriers."""
+    body = _body()
+    body.set_frequency("Q00", 4.2)
+    frequencies = {"Q00": override} if override is not None else None
+    with experiment.use_reset("auto"):
+        if sequential:
+            experiment.sweep_parameter(
+                lambda _: body, sweep_range=[0.3], frequencies=frequencies, plot=False
+            )
+        else:
+            experiment.measure(body, frequencies=frequencies)
+
+    [shot] = sync_sweep.shots
+    assert shot.pulse_schedule.get_frequency("Q00") == (override or 4.2)
+    assert body.get_frequency("Q00") == 4.2
+    assert body.labels == ["Q00"]
+    assert "Q00-ef" not in shot.pulse_schedule.labels
+
+
+@pytest.mark.parametrize(
+    ("reset", "backend_type"),
+    [
+        ("required", Quel3BackendController),
+        ("auto", Quel3BackendController),
+        ("off", Quel1BackendController),
+    ],
+)
+def test_final_capture_only_preserves_readout_and_reset(
+    experiment, reset_schedule, monkeypatch, reset, backend_type
+):
+    """Capture selection retains the readout pulses and follows reset policy."""
+    ctx = experiment.measurement_service.ctx
+    ctx.backend_controller = object.__new__(backend_type)
+    if reset == "required":
+        experiment.register_reset_schedule("Q00", reset_schedule)
+
+    shots = []
+
+    async def run_sweep(schedule, *, sweep_values, config, on_point):
+        assert config["shot_interval"] == 0
+        shots.extend(schedule(value) for value in sweep_values)
+        return SimpleNamespace(
+            results=[
+                SimpleNamespace(
+                    data={
+                        "Q00": [
+                            SimpleNamespace(data=[1j, 2j])
+                            for _ in shot.capture_schedule.captures
+                        ]
+                    }
+                )
+                for shot in shots
+            ]
+        )
+
+    monkeypatch.setattr(ctx.measurement, "run_sweep_measurement", run_sweep)
+    bodies = []
+    for repetitions in (1, 2):
+        body = _body()
+        body.add("RQ00", Blank(2.0))
+        for _ in range(repetitions):
+            body.add("RQ00", Arbitrary([0.1]))
+            body.add("RQ00", Blank(2.0))
+        body.barrier()
+        bodies.append(body)
+
+    with experiment.use_reset(reset):
+        result = measure_single_shot_batch(
+            experiment,
+            bodies,
+            n_shots=2,
+            shot_interval=0,
+            capture_index=-1,
+            final_capture_only=True,
+        )
+
+    assert len(result) == 2
+    for repetitions, shot in enumerate(shots, start=1):
+        ranges = shot.pulse_schedule.get_pulse_ranges()
+        assert ranges.get("Q00-ef", []) == ([range(1)] if reset == "required" else [])
+        assert len(ranges["RQ00"]) == repetitions + 1
+        captures = shot.capture_schedule.channels["RQ00"]
+        assert len(captures) == (
+            repetitions + 1 if backend_type is Quel1BackendController else 1
+        )
+        assert captures[-1].start_time == ranges["RQ00"][-1].start * 2.0
+
+
+def test_final_capture_only_selects_per_channel_for_shared_windows(experiment):
+    """A shared capture stays selected only for channels where it is last."""
+    service = experiment.measurement_service
+    service.ctx.backend_controller = object.__new__(Quel3BackendController)
+    measurement = MeasurementSchedule(
+        pulse_schedule=_body(),
+        capture_schedule=CaptureSchedule(
+            captures=[
+                Capture(channels=["RQ00", "RQ01"], start_time=2, duration=2),
+                Capture(channels=["RQ00"], start_time=6, duration=2),
+            ]
+        ),
+    )
+
+    [(selected, _)] = asyncio.run(
+        service.run_sweep_measurement(
+            lambda _: measurement,
+            sweep_values=[0],
+            final_capture_only=True,
+        )
+    )
+
+    assert {
+        label: [window.start_time for window in windows]
+        for label, windows in selected.capture_schedule.channels.items()
+    } == {"RQ00": [6], "RQ01": [2]}
+    assert len(measurement.capture_schedule.channels["RQ00"]) == 2
+
+
 @pytest.mark.parametrize("synchronous", [False, True])
 def test_reset_checks_frequency_overrides_from_an_enclosing_scope(
     experiment, reset_schedule, sync_sweep, synchronous
@@ -479,16 +634,43 @@ def test_reset_rejects_prebuilt_schedule(experiment):
         asyncio.run(experiment.run_measurement(schedule, reset="auto"))
 
 
+@pytest.mark.parametrize("policy", ["off", "auto", "required"])
+def test_capture_loopback_observes_required_reset(experiment, monkeypatch, policy):
+    """Loopback rejects required reset before handing the waveform to the backend."""
+    result = object()
+    acquisition = Mock(return_value=result)
+    monkeypatch.setattr(
+        experiment.measurement_service.ctx.measurement, "capture_loopback", acquisition
+    )
+    body = _body()
+
+    with experiment.use_reset(policy):
+        if policy == "required":
+            with pytest.raises(
+                ValueError, match="Loopback capture does not support shot reset"
+            ):
+                experiment.capture_loopback(body)
+            acquisition.assert_not_called()
+        else:
+            assert experiment.capture_loopback(body, n_shots=2) is result
+            acquisition.assert_called_once_with(schedule=body, n_shots=2)
+
+
 def test_reset_requires_complete_coverage_for_a_multi_qubit_body(
     experiment, reset_schedule
 ):
-    """Auto skips a partially covered shot and required reports missing qubits."""
+    """Auto resets the registered qubit and required reports missing qubits."""
     experiment.register_reset_schedule("Q00", reset_schedule)
     body = _body()
     body.add("Q01", Blank(2.0))
 
     shot, _ = asyncio.run(experiment.run_measurement(body, reset="auto"))
-    assert "Q00-ef" not in shot.pulse_schedule.labels
+    assert shot.pulse_schedule.get_sampled_sequence("Q00-ef")[0] == pytest.approx(0.2)
+    assert "Q01-ef" not in shot.pulse_schedule.labels
+    assert [capture.channels for capture in shot.capture_schedule.captures] == [
+        ["RQ00"],
+        ["RQ01"],
+    ]
     with pytest.raises(ValueError, match="Q01"):
         asyncio.run(experiment.run_measurement(body, reset="required"))
 
@@ -645,6 +827,27 @@ def test_reset_reregistration_replaces_only_after_validation(
     )
 
 
+def test_register_reset_rejects_inheriting_a_temporary_carrier(
+    experiment, reset_schedule
+):
+    """A failed registration preserves the old carrier and accepts explicit carriers."""
+    experiment.register_reset_schedule("Q00", reset_schedule)
+    with (
+        experiment.modified_frequencies({"Q00-ef": 4.2}),
+        pytest.raises(ValueError, match=r"Q00-ef.*temporary frequency"),
+    ):
+        experiment.register_reset_schedule("Q00", reset_schedule)
+
+    shot, _ = asyncio.run(experiment.run_measurement(_body(), reset="required"))
+    assert shot.pulse_schedule.get_frequency("Q00-ef") == 4.1
+
+    reset_schedule.set_frequency("Q00-ef", 4.15)
+    with experiment.modified_frequencies({"Q00-ef": 4.2}):
+        experiment.register_reset_schedule("Q00", reset_schedule)
+    shot, _ = asyncio.run(experiment.run_measurement(_body(), reset="required"))
+    assert shot.pulse_schedule.get_frequency("Q00-ef") == 4.15
+
+
 @pytest.mark.parametrize("periods", [(1.0,), (2.0, 1.0)])
 def test_reset_reregistration_rejects_wrong_sampling_period(
     experiment, reset_schedule, periods
@@ -678,6 +881,23 @@ def test_reset_rejects_an_override_of_its_carrier(experiment, reset_schedule):
         experiment.run_measurement(_body(), reset="required", frequencies={"Q00": 4.2})
     )
     assert run.pulse_schedule.get_frequency("Q00") == 4.2
+
+
+@pytest.mark.parametrize("policy", ["auto", "required"])
+def test_pair_reset_carrier_conflict_reports_both_frequencies(experiment, policy):
+    """A pair reset conflicting with the experiment reports the channel and both carriers."""
+    with PulseSchedule() as reset:
+        reset.add("Q00", Arbitrary([0.2]))
+        reset.add("Q00-Q01", Arbitrary([0.3]))
+    experiment.register_reset_schedule(("Q00", "Q01"), reset)
+    with PulseSchedule() as body:
+        body.add("Q00", Arbitrary([0.4]))
+        body.add("Q01", Arbitrary([0.4]))
+
+    with pytest.raises(ValueError, match=r"Q00.*reset 4\.1 GHz.*experiment 4\.2 GHz"):
+        asyncio.run(
+            experiment.run_measurement(body, reset=policy, frequencies={"Q00": 4.2})
+        )
 
 
 def test_reset_accepts_its_carrier_in_mhz(experiment, reset_schedule):

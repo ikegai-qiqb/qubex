@@ -70,6 +70,7 @@ def session(monkeypatch):
         ctx=SimpleNamespace(
             measurement=SimpleNamespace(sampling_period=0.4),
             experiment_system=SimpleNamespace(measurement_defaults=None),
+            frequency_overrides={},
             resolve_qubit_label=lambda target: target,
             resolve_ge_label=lambda target: target,
             resolve_ef_label=lambda target: f"{target}-ef",
@@ -128,6 +129,16 @@ def session(monkeypatch):
         calibration=calibration,
         preparations=preparations,
     )
+
+
+@pytest.mark.parametrize("label", ["Q064", "Q064-ef", "Q064-read"])
+def test_evaluation_rejects_temporary_carrier_overrides(session, saved_reset, label):
+    """Temporary carriers stop evaluation before alias setup or acquisition."""
+    session.exp.ctx.frequency_overrides = {label: 4.2}
+    with pytest.raises(ValueError, match=rf"temporary.*{label}"):
+        evaluate_f0g1_reset(session.exp, "Q064", path=saved_reset, plot=False)
+    assert not session.preparations
+    assert not session.acquisitions
 
 
 def test_evaluation_uses_one_calibration_and_four_times_the_final_shots(

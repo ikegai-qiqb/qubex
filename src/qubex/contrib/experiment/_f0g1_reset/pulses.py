@@ -299,6 +299,31 @@ def _configured_backend(exp: Experiment, target: str) -> Quel3BackendController:
     return backend
 
 
+def _validate_diagnostic_carriers(
+    exp: Experiment, targets: Sequence[str], *, extra_channels: Sequence[str] = ()
+) -> None:
+    """Protect calibrated state preparation, gates, and readout during acquisition."""
+    overrides = exp.ctx.frequency_overrides
+    if not overrides:
+        return
+
+    calibrated_channels = set(extra_channels)
+    for target in targets:
+        calibrated_channels.update(
+            (
+                exp.ctx.resolve_ge_label(target),
+                exp.ctx.resolve_ef_label(target),
+                exp.ctx.resolve_read_label(target),
+            )
+        )
+    conflicts = sorted(calibrated_channels.intersection(overrides))
+    if conflicts:
+        raise ValueError(
+            "f0g1 reset acquisition requires calibrated carriers. "
+            f"Remove temporary frequency overrides for {', '.join(conflicts)}."
+        )
+
+
 def _reset_path(exp: Experiment, path: Path | str | None) -> Path:
     """Resolve the local reset calibration path."""
     return (

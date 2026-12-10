@@ -25,7 +25,6 @@ from qubex.contrib.experiment.gef_population_estimation import (
     _DEFAULT_CALIBRATION_N_SHOTS,
     GefPopulationCalibration,
     GefPopulationFit,
-    _resolve_positive_real,
     _resolve_shot_count,
     _resolve_shot_interval,
     _validate_calibration,
@@ -56,6 +55,7 @@ from .pulses import (
     _ResetFile,
     _ResetParameters,
     _ResetTone,
+    _validate_diagnostic_carriers,
     _validate_instrument,
 )
 
@@ -94,7 +94,12 @@ class F0G1DriveCalibration:
 
 def _positive(name: str, value: float) -> float:
     """Validate one physical or sweep parameter that must be positive."""
-    return _resolve_positive_real(value, name=name, default=value)
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError(f"{name} must be a real number.")
+    resolved = float(value)
+    if not np.isfinite(resolved) or resolved <= 0.0:
+        raise ValueError(f"{name} must be positive and finite.")
+    return resolved
 
 
 def _grid(name: str, values: ArrayLike, minimum_size: int = 3) -> NDArray[np.float64]:
@@ -396,7 +401,8 @@ def calibrate_f0g1_drive(
     Notes
     -----
     May deploy a reset-tone alias and acquire a GEF calibration. Acquires
-    shots with automatic reset temporarily off.
+    shots with automatic reset temporarily off. Temporary frequency overrides
+    on the calibrated GE, EF, or readout channels raise an error.
     """
     amplitude = _positive("f0g1_amplitude", f0g1_amplitude)
     if amplitude >= 1:
@@ -412,6 +418,7 @@ def calibrate_f0g1_drive(
             "Fine duration bounds must be positive and decay factors nonnegative."
         )
 
+    _validate_diagnostic_carriers(exp, [target])
     run = _CalibrationRun(
         exp,
         target,
@@ -646,6 +653,7 @@ def calibrate_f0g1_reset(
     port budget and merges the target entry into the YAML on success.
     """
     _configured_backend(exp, target)
+    _validate_diagnostic_carriers(exp, [target])
     system_id = exp.config_loader.system_id
     destination = _reset_path(exp, path).resolve()
     _load_or_create_reset_file(destination, system_id)
