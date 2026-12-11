@@ -145,7 +145,7 @@ def _prepare_reset_targets(
         registered = targets.get(label)
         if registered is not None and (
             registered.qubit != target
-            or registered.type != TargetType.CTRL_FH
+            or registered.type != TargetType.CTRL_RESET
             or registered.channel.port != port
         ):
             raise ValueError(
@@ -165,7 +165,7 @@ def _prepare_reset_targets(
             box_id=port.box_id,
             port_number=port.number,
             qubit_label=target,
-            target_type=TargetType.CTRL_FH,
+            target_type=TargetType.CTRL_RESET,
         )
         instrument = next(
             (

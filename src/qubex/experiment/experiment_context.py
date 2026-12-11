@@ -1136,6 +1136,7 @@ class ExperimentContext:
             TargetType.CTRL_FH,
             TargetType.CTRL_2Q,
             TargetType.CTRL_CR,
+            TargetType.CTRL_RESET,
             TargetType.UNKNOWN,
         ):
             return qubit

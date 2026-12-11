@@ -250,7 +250,7 @@ def test_prepare_reset_uses_local_yaml_and_reuses_both_aliases(
         assert schedule.get_frequency(label) == frequency
         assert abs(schedule.get_sampled_sequence(label)[60]) == pytest.approx(amplitude)
         assert not schedule.get_sampled_sequence(label)[10240:].any()
-        assert experiment.exp.targets[label].type == TargetType.CTRL_FH
+        assert experiment.exp.targets[label].type == TargetType.CTRL_RESET
     assert [(spec.alias, spec.port_id) for spec in experiment.deployed] == [
         ("Q064-f0g1", "quel3-test:tx_p16"),
         ("Q064-ef-reset", "quel3-test:tx_p16"),
@@ -383,14 +383,22 @@ def test_prepare_reset_is_exported_from_contrib():
     assert experiment_contrib.prepare_f0g1_pair_reset is prepare_f0g1_pair_reset
 
 
-def test_rejects_alias_owned_by_an_inactive_qubit(experiment, reset_entry, tmp_path):
-    """Preflight catches conflicting ownership even for targets outside the active view."""
+@pytest.mark.parametrize(
+    ("qubit", "target_type"),
+    [("Q000", TargetType.CTRL_RESET), ("Q064", TargetType.CTRL_FH)],
+)
+def test_rejects_conflicting_reset_alias(
+    experiment, reset_entry, tmp_path, qubit, target_type
+):
+    """Preflight catches conflicting types and ownership outside the active view."""
     path = _write_reset_file(tmp_path / "shared.yaml", reset_entry)
     alias = "Q064-ef-reset"
     targets = experiment.exp.targets
     experiment.exp.experiment_system.gen_targets = {
         **targets,
-        alias: SimpleNamespace(qubit="Q000", type=TargetType.CTRL_FH),
+        alias: SimpleNamespace(
+            qubit=qubit, type=target_type, channel=targets["Q064"].channel
+        ),
     }
 
     with pytest.raises(ValueError, match=f"{alias}.*conflicts"):

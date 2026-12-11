@@ -1,0 +1,415 @@
+"""Tests for the QuEL-1 g0e1 configuration workflow."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+import yaml
+from qxpulse import Arbitrary, PulseSchedule
+from rich.prompt import Confirm
+
+from qubex import Experiment
+from qubex.contrib.experiment.g0e1_reset import (
+    configure_g0e1_reset,
+    restore_g0e1_configuration,
+)
+from qubex.system import SystemManager, TargetType
+from qubex.system.control_system import GenPort
+
+
+def _write_yaml(path: Path, document: dict) -> None:
+    with path.open("w", encoding="utf-8") as stream:
+        yaml.safe_dump(document, stream)
+
+
+@pytest.fixture
+def experiment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Experiment:
+    """Build a session with three-channel mixer ports and direct-output ports."""
+    monkeypatch.setattr(SystemManager, "_instance", None)
+    config = tmp_path / "config"
+    params = tmp_path / "params"
+    config.mkdir()
+    params.mkdir()
+    boxes = {
+        "A": {"type": "quel1-a", "name": "A", "address": "192.0.2.1", "adapter": "a"},
+        "B": {
+            "type": "quel1se-riken8",
+            "name": "B",
+            "address": "192.0.2.2",
+            "adapter": "b",
+            "options": ["se8_mxfe1_awg1331"],
+        },
+    }
+    wiring = [
+        {
+            "mux": 0,
+            "ctrl": ["A-2", "A-4", "B-6", "B-9"],
+            "read_out": "A-1",
+            "read_in": "A-0",
+            "pump": "A-3",
+        },
+        {
+            "mux": 1,
+            "ctrl": ["B-7", "B-8", "A-9", "A-11"],
+            "read_out": "A-8",
+            "read_in": "A-7",
+            "pump": "A-10",
+        },
+    ]
+    boxes["C"] = {
+        "type": "quel1se-riken8",
+        "name": "C",
+        "address": "192.0.2.4",
+        "adapter": "c",
+    }
+    wiring[1]["ctrl"][0] = "C-6"
+    for name, value in {
+        "chip": {"TEST": {"name": "Test", "n_qubits": 16, "clock_master": "192.0.2.3"}},
+        "box": boxes,
+        "wiring": {"TEST": wiring},
+    }.items():
+        _write_yaml(config / f"{name}.yaml", value)
+    for name, values in {
+        "control_frequency": [7.8, 8.62, 4.3, 4.35, 4.55, 4.45, 7.9, 8.5],
+        "control_frequency_ef": [7.45, 8.27, 4.05, 4.1, 4.3, 4.2, 7.55, 8.15],
+        "resonator_frequency": [10.12, 10.25, 9.95, 10.36, 6.4, 6.2, 10.2, 10.1],
+    }.items():
+        _write_yaml(
+            params / f"{name}.yaml",
+            {"data": {f"Q{i:02d}": value for i, value in enumerate(values)}},
+        )
+    exp = Experiment(
+        system_id="TEST",
+        qubits=[f"Q{i:02d}" for i in range(8)],
+        config_dir=config,
+        params_dir=params,
+        calib_note_path=tmp_path / "calib.json",
+    )
+    monkeypatch.setattr(exp.session_service, "is_connected", lambda: True)
+    return exp
+
+
+def _hardware(exp: Experiment, monkeypatch: pytest.MonkeyPatch) -> Mock:
+    def dump(box_id: str) -> dict:
+        box = exp.experiment_system.get_box(box_id)
+        return {
+            "ports": {
+                p.number: {
+                    "lo_freq": p.lo_freq,
+                    "sideband": p.sideband,
+                    "cnco_freq": p.cnco_freq,
+                    "channels": {
+                        c.number: {"fnco_freq": c.fnco_freq} for c in p.channels
+                    },
+                }
+                for p in box.control_ports
+                if isinstance(p, GenPort)
+            }
+        }
+
+    push = Mock()
+    monkeypatch.setattr(exp.system_manager, "push", push)
+    monkeypatch.setattr(exp.backend_controller, "dump_box", dump)
+    return push
+
+
+def test_three_channel_configuration_replaces_driver_bindings(experiment, monkeypatch):
+    """Three-channel setup uses only the new GE, EF, CR and reset bindings."""
+    push = _hardware(experiment, monkeypatch)
+    report = configure_g0e1_reset(experiment, "Q00", confirm=False)
+    assert report is not None
+    assert report["Q00"].channels[0] == ("Q00", "Q00-ef")
+    assert report["Q00"].channels[2] == ("Q00-g0e1",)
+    assert experiment.targets["Q00-g0e1"].type is TargetType.CTRL_RESET
+    assert experiment.targets["Q00-ef"].channel.number == 0
+    assert experiment.targets["Q00-Q01"].channel.number == 1
+    reset = experiment.targets["Q00-g0e1"]
+    assert abs(reset.frequency - reset.fine_frequency) + 0.06 <= 0.25
+    schedule = PulseSchedule()
+    schedule.add(
+        reset.label,
+        Arbitrary([0.2] * 64, sampling_period=experiment.measurement.sampling_period),
+    )
+    experiment.register_reset_schedule("Q00", schedule)
+    driver_map = experiment.backend_controller.get_resource_map(["Q00-Q01", "Q00-ef"])
+    assert [entry["channel_number"] for entry in driver_map["Q00-Q01"]] == [1]
+    assert [entry["channel_number"] for entry in driver_map["Q00-ef"]] == [0]
+    assert "Q00-Q02" in report["Q00"].unavailable_cr
+    with pytest.raises(ValueError, match="Q00-Q02"):
+        experiment.backend_controller.get_resource_map(["Q00-Q02"])
+    assert (
+        experiment.experiment_system.get_qubit_port_set("Q00").read_out_port.cnco_freq
+        is not None
+    )
+    push.assert_called_once()
+
+
+def test_two_channel_configuration_reports_and_removes_old_cr(
+    experiment, monkeypatch, caplog
+):
+    """A two-channel direct-output port reserves its second channel for reset."""
+    _hardware(experiment, monkeypatch)
+    previous_cr = {
+        target.label
+        for target in experiment.experiment_system.cr_targets
+        if target.qubit == "Q04"
+    }
+    assert previous_cr
+    report = configure_g0e1_reset(experiment, "Q04", confirm=False)
+    assert report is not None
+    assert report["Q04"].channels == {0: ("Q04", "Q04-ef"), 1: ("Q04-g0e1",)}
+    assert set(report["Q04"].unavailable_cr) == previous_cr
+    assert all(label in caplog.text for label in previous_cr)
+    assert previous_cr.isdisjoint(experiment.targets)
+    with pytest.raises(ValueError, match="Q04-CR"):
+        experiment.backend_controller.get_resource_map(["Q04-CR"])
+    assert experiment.targets["Q04-g0e1"].channel.port.lo_freq is None
+
+
+def test_one_channel_rejects_plan_before_any_push(experiment, monkeypatch):
+    """Selecting a one-channel qubit rejects the whole configuration before applying it."""
+    push = _hardware(experiment, monkeypatch)
+    before = experiment.experiment_system
+    with pytest.raises(ValueError, match=r"Q02.*1 AWG"):
+        configure_g0e1_reset(experiment, ["Q00", "Q02"], confirm=False)
+    assert experiment.experiment_system is before
+    push.assert_not_called()
+
+
+def test_shared_control_port_rejects_plan_before_any_push(experiment, monkeypatch):
+    """A dedicated layout would overwrite the other qubit's settings on a shared port."""
+    push = _hardware(experiment, monkeypatch)
+    before = experiment.experiment_system
+    path = experiment.config_loader.config_path / "wiring.yaml"
+    wiring = yaml.safe_load(path.read_text())
+    control = wiring["TEST"][0]["ctrl"]
+    control[1] = control[0]
+    _write_yaml(path, wiring)
+
+    with pytest.raises(ValueError, match=r"Q00.*shared control port"):
+        configure_g0e1_reset(experiment, "Q00", confirm=False)
+
+    assert experiment.experiment_system is before
+    push.assert_not_called()
+
+
+def test_restore_releases_the_reset_channel(experiment, monkeypatch):
+    """Returning to the standard mode drops the reset alias and restores CR routing."""
+    _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(experiment, "Q00", confirm=False)
+    restore_g0e1_configuration(experiment, mode="ge-ef-cr", confirm=False)
+    assert "Q00-g0e1" not in experiment.targets
+    with pytest.raises(ValueError, match="Q00-g0e1"):
+        experiment.backend_controller.get_resource_map(["Q00-g0e1"])
+    driver_map = experiment.backend_controller.get_resource_map(["Q00-Q01", "Q00-ef"])
+    assert [entry["channel_number"] for entry in driver_map["Q00-Q01"]] == [2]
+    assert [entry["channel_number"] for entry in driver_map["Q00-ef"]] == [1]
+
+
+def test_restore_removes_driver_alias_left_after_standard_configure(
+    experiment, monkeypatch
+):
+    """Restore recovers a g0e1 port whose model was already reloaded by configure."""
+    _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(experiment, "Q00", confirm=False)
+    experiment.configure(mode="ge-ef-cr", confirm=False)
+    assert "Q00-g0e1" not in experiment.targets
+
+    restore_g0e1_configuration(experiment, confirm=False)
+
+    backend = experiment.backend_controller
+    with pytest.raises(ValueError, match="Q00-g0e1"):
+        backend.get_resource_map(["Q00-g0e1"])
+    assert [
+        entry["channel_number"]
+        for entry in backend.get_resource_map(["Q00-Q01"])["Q00-Q01"]
+    ] == [2]
+
+
+def test_restore_mode_change_replaces_cr_bindings_on_other_ports(
+    experiment, monkeypatch
+):
+    """Changing the standard layout rebinds CR on every port whose routing moved."""
+    _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(experiment, "Q00", confirm=False)
+    previous = {
+        target.label: target.channel.number
+        for target in experiment.experiment_system.cr_targets
+        if target.qubit != "Q00"
+    }
+
+    restore_g0e1_configuration(experiment, mode="ge-ef-cr", confirm=False)
+
+    moved = {
+        target.label: target.channel.number
+        for target in experiment.experiment_system.cr_targets
+        if target.label in previous and previous[target.label] != target.channel.number
+    }
+    assert moved
+    resources = experiment.backend_controller.get_resource_map(list(moved))
+    for label, channel in moved.items():
+        assert [entry["channel_number"] for entry in resources[label]] == [channel]
+
+
+def test_configure_uses_the_active_standard_mode(experiment, monkeypatch):
+    """Configuring g0e1 preserves the active mode on the other control ports."""
+    _hardware(experiment, monkeypatch)
+    experiment.configure(mode="ge-ef-cr", confirm=False)
+
+    configure_g0e1_reset(experiment, "Q00", confirm=False)
+
+    assert experiment.targets["Q01-ef"].channel.number == 1
+
+
+def test_configure_includes_a_pump_on_a_separate_box(experiment, monkeypatch):
+    """A separately wired pump for the active mux is included in the hardware push."""
+    push = _hardware(experiment, monkeypatch)
+    experiment.qubit_labels[:] = ["Q00"]
+    config = experiment.config_loader.config_path
+    boxes = yaml.safe_load((config / "box.yaml").read_text())
+    boxes["D"] = {**boxes["A"], "name": "D", "address": "192.0.2.5"}
+    _write_yaml(config / "box.yaml", boxes)
+    wiring = yaml.safe_load((config / "wiring.yaml").read_text())
+    wiring["TEST"][0]["pump"] = "D-3"
+    _write_yaml(config / "wiring.yaml", wiring)
+
+    configure_g0e1_reset(experiment, "Q00", confirm=False)
+
+    assert set(push.call_args.kwargs["box_ids"]) == {"A", "D"}
+
+
+def test_restore_checks_readback_and_can_be_retried(experiment, monkeypatch):
+    """An unconfirmed restore raises and can be reapplied in the same session."""
+    push = _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(experiment, "Q00", confirm=False)
+    backend = experiment.backend_controller
+    last_verified_state = experiment.system_manager.cached_state
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "dump_box", lambda _: {})
+        with pytest.raises(RuntimeError, match="readback mismatch"):
+            restore_g0e1_configuration(experiment, confirm=False)
+    assert experiment.system_manager.cached_state == last_verified_state
+
+    restore_g0e1_configuration(experiment, confirm=False)
+
+    assert push.call_count == 3
+    assert "Q00-g0e1" not in experiment.targets
+
+
+def test_reconfiguring_another_port_restores_the_previous_port(experiment, monkeypatch):
+    """Reconfiguring g0e1 on a different port restores the old port's CR routing."""
+    _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(experiment, "Q00", confirm=False)
+    configure_g0e1_reset(experiment, "Q04", confirm=False)
+
+    assert "Q00-g0e1" not in experiment.targets
+    with pytest.raises(ValueError, match="Q00-g0e1"):
+        experiment.backend_controller.get_resource_map(["Q00-g0e1"])
+    driver_map = experiment.backend_controller.get_resource_map(["Q00-Q01", "Q04-g0e1"])
+    assert [entry["channel_number"] for entry in driver_map["Q00-Q01"]] == [
+        experiment.targets["Q00-Q01"].channel.number
+    ]
+    assert [entry["channel_number"] for entry in driver_map["Q04-g0e1"]] == [1]
+
+
+def test_saved_frequency_and_explicit_override(experiment, monkeypatch, tmp_path):
+    """A saved center is used unless a frequency is explicitly supplied."""
+    _hardware(experiment, monkeypatch)
+    path = tmp_path / "reset.yaml"
+    _write_yaml(
+        path,
+        {
+            "schema_version": 1,
+            "system_id": "TEST",
+            "data": {"Q00": {"g0e1_frequency_ghz": 8.97}},
+        },
+    )
+    configure_g0e1_reset(experiment, "Q00", path=path, confirm=False)
+    assert experiment.targets["Q00-g0e1"].frequency == pytest.approx(8.97)
+    configure_g0e1_reset(
+        experiment, "Q00", path=path, frequencies_ghz={"Q00": 8.94}, confirm=False
+    )
+    assert experiment.targets["Q00-g0e1"].frequency == pytest.approx(8.94)
+
+
+def test_unsupported_sweep_leaves_the_previous_session_in_place(
+    experiment, monkeypatch
+):
+    """A sweep that cannot fit is reported before replacing state or pushing settings."""
+    push = _hardware(experiment, monkeypatch)
+    before = experiment.experiment_system
+    with pytest.raises(ValueError, match=r"Q00.*bandwidth"):
+        configure_g0e1_reset(experiment, "Q00", sweep_half_width_ghz=0.3, confirm=False)
+    assert experiment.experiment_system is before
+    push.assert_not_called()
+
+
+def test_cancelling_does_not_publish_the_planned_layout(experiment, monkeypatch):
+    """Declining the confirmation keeps the previous registry and skips the push."""
+    push = _hardware(experiment, monkeypatch)
+    monkeypatch.setattr(Confirm, "ask", lambda _: False)
+    before = experiment.experiment_system
+    assert configure_g0e1_reset(experiment, "Q00") is None
+    assert experiment.experiment_system is before
+    push.assert_not_called()
+
+
+def test_configuration_checks_hardware_readback(experiment, monkeypatch):
+    """A mismatched hardware readback raises instead of reporting success."""
+    _hardware(experiment, monkeypatch)
+    monkeypatch.setattr(experiment.backend_controller, "dump_box", lambda _: {})
+    with pytest.raises(RuntimeError, match="g0e1 readback mismatch for Q00"):
+        configure_g0e1_reset(experiment, "Q00", confirm=False)
+
+
+def test_configuration_checks_the_sideband_readback(experiment, monkeypatch):
+    """Matching oscillator values are insufficient when the mixer sideband is wrong."""
+    _hardware(experiment, monkeypatch)
+    backend = experiment.backend_controller
+    dump_box = backend.dump_box
+
+    def wrong_sideband(box_id):
+        settings = dump_box(box_id)
+        if box_id == "A":
+            settings["ports"][2]["sideband"] = "U"
+        return settings
+
+    monkeypatch.setattr(backend, "dump_box", wrong_sideband)
+    with pytest.raises(RuntimeError, match="g0e1 readback mismatch for Q00"):
+        configure_g0e1_reset(experiment, "Q00", confirm=False)
+
+
+def test_ge_and_ef_reject_exact_awg_band_edge(experiment, monkeypatch):
+    """The planner excludes the AWG edge that the target registry marks unavailable."""
+    push = _hardware(experiment, monkeypatch)
+    params = experiment.config_loader.params_path
+    for name, frequency in (
+        ("control_frequency", 7.75),
+        ("control_frequency_ef", 7.25),
+    ):
+        path = params / f"{name}.yaml"
+        document = yaml.safe_load(path.read_text())
+        document["data"]["Q00"] = frequency
+        _write_yaml(path, document)
+
+    with pytest.raises(ValueError, match=r"Q00.*bandwidth"):
+        configure_g0e1_reset(
+            experiment, "Q00", frequencies_ghz={"Q00": 8.7}, confirm=False
+        )
+    push.assert_not_called()
+
+
+def test_ge_and_ef_can_use_the_full_awg_band(experiment, monkeypatch):
+    """A 450 MHz GE/EF gap fits on one channel with the common 250 MHz limit."""
+    _hardware(experiment, monkeypatch)
+    path = experiment.config_loader.params_path / "control_frequency_ef.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(document, dict)
+    document["data"]["Q00"] = 7.35
+    _write_yaml(path, document)
+    configure_g0e1_reset(experiment, "Q00", frequencies_ghz={"Q00": 8.8}, confirm=False)
+    ge, ef = (experiment.targets[label] for label in ("Q00", "Q00-ef"))
+    assert ge.channel is ef.channel
+    assert 0.2 < max(abs(t.frequency - t.fine_frequency) for t in (ge, ef)) <= 0.25
