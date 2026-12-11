@@ -9,7 +9,8 @@ import pytest
 import yaml
 from qxpulse import Arbitrary, Waveform
 
-import qubex.contrib.experiment._f0g1_reset.evaluation as evaluation
+import qubex.contrib.experiment._reset.evaluation as reset_evaluation
+import qubex.contrib.experiment._reset.f0g1.evaluation as evaluation
 import qubex.contrib.experiment.gef_population_estimation as gef
 from qubex import contrib
 from qubex.backend.quel3 import Quel3BackendController
@@ -122,7 +123,7 @@ def session(monkeypatch):
     monkeypatch.setattr(
         evaluation, "_prepare_reset_targets", lambda *args: preparations.append(args)
     )
-    monkeypatch.setattr(evaluation, "measure_gef_populations", measure)
+    monkeypatch.setattr(reset_evaluation, "measure_gef_populations", measure)
     return SimpleNamespace(
         exp=exp,
         acquisitions=acquisitions,
@@ -258,7 +259,7 @@ def test_evaluation_runs_the_gef_fit_with_reset_carriers(
         return [{"Q064": np.resize(iq[state], n_shots)} for state in states]
 
     monkeypatch.setattr(
-        evaluation, "measure_gef_populations", gef.measure_gef_populations
+        reset_evaluation, "measure_gef_populations", gef.measure_gef_populations
     )
     monkeypatch.setattr(gef, "measure_single_shot_batch", measure)
     result = evaluate_f0g1_reset(
@@ -315,8 +316,13 @@ def test_population_figure_displays_full_endpoint_error_bars():
     """All panels keep a common y range that includes the final error bars."""
     populations = np.tile([0.98, 0.02, 0.0], (2, 3, 1))
     standard_error = np.full((3, 3), 0.15)
-    figure = evaluation._population_figure(  # noqa: SLF001
-        "Q064", np.array([0.0, 32.0]), populations, standard_error
+    figure = reset_evaluation._population_figure(  # noqa: SLF001
+        "Q064",
+        np.array([0.0, 32.0]),
+        populations,
+        standard_error,
+        reset_name="f0g1",
+        prepared_states=("g", "e", "f"),
     )
 
     ranges = [

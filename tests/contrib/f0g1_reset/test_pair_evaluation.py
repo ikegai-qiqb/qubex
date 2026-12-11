@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 import pytest
 from qxpulse import Arbitrary, Blank, PulseSchedule, Waveform
 
-import qubex.contrib.experiment._f0g1_reset.pair as pair
+import qubex.contrib.experiment._reset.f0g1.pair as pair
 from qubex import contrib
 from qubex.contrib import experiment as experiment_contrib
 from qubex.contrib.experiment.f0g1_reset import evaluate_f0g1_pair_reset

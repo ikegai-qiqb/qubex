@@ -1,0 +1,328 @@
+"""Shared acquisition and results for single-qubit reset duration sweeps."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from numbers import Real
+from typing import cast
+
+import numpy as np
+import plotly.graph_objects as go
+from numpy.typing import NDArray
+from plotly.subplots import make_subplots
+from qxpulse import Blank, PulseSchedule
+
+from qubex.analysis import fitting
+from qubex.contrib.experiment.gef_population_estimation import (
+    _DEFAULT_CALIBRATION_N_SHOTS,
+    _DEFAULT_N_SHOTS,
+    GefPopulationBootstrap,
+    GefPopulationCalibration,
+    GefPopulationFit,
+    _normalize_bootstrap_calibration_iq,
+    _resolve_shot_count,
+    _resolve_shot_interval,
+    _validate_calibration,
+    _validate_nonnegative_integer,
+    measure_gef_populations,
+)
+from qubex.experiment import Experiment
+from qubex.experiment.models.result import Result
+
+from .support import _append_reset, _grid_duration
+
+_STATES = ("g", "e", "f")
+
+
+@dataclass(frozen=True)
+class _EvaluationOptions:
+    """Validated acquisition and display options for a reset sweep."""
+
+    n_shots: int
+    calibration_n_shots: int | None
+    final_n_shots: int
+    final_n_bootstrap: int
+    shot_interval: float
+    measure_reference: bool
+    enable_tqdm: bool
+    plot: bool
+
+
+def _resolve_evaluation_options(
+    exp: Experiment,
+    *,
+    calibration: Mapping[str, GefPopulationCalibration] | None,
+    n_shots: int,
+    calibration_n_shots: int,
+    final_n_shots: int | None,
+    final_n_bootstrap: int,
+    shot_interval: float | None,
+    measure_reference: bool,
+    enable_tqdm: bool,
+    plot: bool,
+) -> _EvaluationOptions:
+    """Validate the common options before configuring aliases or measuring."""
+    n_shots = _resolve_shot_count(n_shots, name="n_shots", default=_DEFAULT_N_SHOTS)
+    final_n_shots = _resolve_shot_count(
+        final_n_shots, name="final_n_shots", default=4 * n_shots
+    )
+    calibration_shots = (
+        _resolve_shot_count(
+            calibration_n_shots,
+            name="calibration_n_shots",
+            default=_DEFAULT_CALIBRATION_N_SHOTS,
+        )
+        if calibration is None
+        else None
+    )
+    final_n_bootstrap = _validate_nonnegative_integer(
+        final_n_bootstrap, name="final_n_bootstrap"
+    )
+    interval = _resolve_shot_interval(exp, shot_interval)
+    for name, value in (
+        ("measure_reference", measure_reference),
+        ("enable_tqdm", enable_tqdm),
+        ("plot", plot),
+    ):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be boolean.")
+    return _EvaluationOptions(
+        n_shots=n_shots,
+        calibration_n_shots=calibration_shots,
+        final_n_shots=final_n_shots,
+        final_n_bootstrap=final_n_bootstrap,
+        shot_interval=interval,
+        measure_reference=measure_reference,
+        enable_tqdm=enable_tqdm,
+        plot=plot,
+    )
+
+
+def _evaluation_calibration(
+    target: str,
+    calibration: Mapping[str, GefPopulationCalibration] | None,
+    final_n_bootstrap: int,
+) -> Mapping[str, GefPopulationCalibration] | None:
+    """Check reusable GEF calibration and any IQ required for bootstrapping."""
+    if calibration is None:
+        return None
+    selected = _validate_calibration([target], calibration)
+    if final_n_bootstrap:
+        _normalize_bootstrap_calibration_iq(selected, [target])
+    return selected
+
+
+def _drive_durations(
+    ramp: float, maximum: float, sampling_period: float
+) -> NDArray[np.float64]:
+    """Double the minimum drive length and include the exact endpoint."""
+    if isinstance(maximum, bool) or not isinstance(maximum, Real):
+        raise TypeError("max_drive_duration_ns must be a real number.")
+    samples = 2 * round(
+        _grid_duration("ramp_duration_ns", ramp, sampling_period) / sampling_period
+    )
+    last = round(
+        _grid_duration("max_drive_duration_ns", maximum, sampling_period)
+        / sampling_period
+    )
+    if samples == 0:
+        raise ValueError("ramp_duration_ns must span at least one sample.")
+    if last < samples:
+        raise ValueError(
+            "max_drive_duration_ns must cover two ramp_duration_ns intervals."
+        )
+
+    durations = [0]
+    while samples < last:
+        durations.append(samples)
+        samples *= 2
+    durations.append(last)
+    return np.asarray(durations, dtype=np.float64) * sampling_period
+
+
+def _blank_reference(reset: PulseSchedule) -> PulseSchedule:
+    """Keep the endpoint timing and carriers with the reset pulses idle."""
+    with PulseSchedule() as reference:
+        for label in reset.labels:
+            period = reset.get_sequence(label, copy=False).sampling_period
+            reference.add(label, Blank(reset.duration, sampling_period=period))
+        reference.set_frequencies(reset.get_frequencies())
+    return reference
+
+
+def _population_figure(
+    target: str,
+    durations: NDArray[np.float64],
+    populations: NDArray[np.float64],
+    final_standard_error: NDArray[np.float64],
+    *,
+    reset_name: str,
+    prepared_states: tuple[str, ...],
+) -> go.Figure:
+    """Plot positive times on a log axis and show analytic errors at the endpoint."""
+    figure = make_subplots(
+        rows=len(prepared_states),
+        cols=1,
+        shared_xaxes=True,
+        subplot_titles=tuple(f"Initial {state}" for state in prepared_states),
+    )
+    for row in range(len(prepared_states)):
+        for column, state in enumerate(_STATES):
+            error = np.zeros(durations.size - 1)
+            error[-1] = final_standard_error[row, column]
+            figure.add_trace(
+                go.Scatter(
+                    x=durations[1:],
+                    y=populations[1:, row, column],
+                    error_y={"type": "data", "array": error},
+                    mode="lines+markers",
+                    line={"color": fitting.COLORS[column]},
+                    name=f"P_{state}",
+                    legendgroup=state,
+                    showlegend=row == 0,
+                ),
+                row=row + 1,
+                col=1,
+            )
+    lower = min(0.0, float(np.min(populations[-1] - final_standard_error)))
+    upper = max(1.0, float(np.max(populations[-1] + final_standard_error)))
+    figure.update_yaxes(title_text="Population", range=[lower - 0.03, upper + 0.03])
+    figure.update_xaxes(type="log")
+    figure.update_xaxes(
+        title_text="Drive duration (ns)", row=len(prepared_states), col=1
+    )
+    figure.update_layout(
+        title=f"{reset_name} reset: {target}",
+        template="plotly_white",
+        height=250 * len(prepared_states),
+    )
+    return figure
+
+
+def _evaluate_reset(
+    exp: Experiment,
+    target: str,
+    *,
+    reset_name: str,
+    durations: NDArray[np.float64],
+    preparations: Mapping[str, PulseSchedule],
+    resets: Sequence[PulseSchedule],
+    parameters: dict[str, object],
+    calibration: Mapping[str, GefPopulationCalibration] | None,
+    options: _EvaluationOptions,
+) -> Result:
+    """Acquire a reset sweep and summarize the measured GEF populations."""
+    prepared_states = tuple(preparations)
+    sweep_schedules = {f"{state}/0": prep for state, prep in preparations.items()}
+    for index, reset in enumerate(resets[:-1], start=1):
+        for state, prep in preparations.items():
+            sweep_schedules[f"{state}/{index}"] = _append_reset(prep, reset)
+
+    last = len(durations) - 1
+    endpoint = resets[-1]
+    reference = _blank_reference(endpoint) if options.measure_reference else None
+    final_schedules: dict[str, PulseSchedule] = {}
+    for state, prep in preparations.items():
+        final_schedules[f"{state}/{last}"] = _append_reset(prep, endpoint)
+        if reference is not None:
+            final_schedules[f"{state}/off"] = _append_reset(prep, reference)
+
+    with exp.use_reset("off"):
+        sweep = measure_gef_populations(
+            exp,
+            targets=[target],
+            sequences=sweep_schedules,
+            calibration=calibration,
+            calibration_n_shots=options.calibration_n_shots,
+            n_shots=options.n_shots,
+            shot_interval=options.shot_interval,
+            n_bootstrap=0,
+            enable_tqdm=options.enable_tqdm,
+            progress_label=f"{reset_name} reset sweep",
+        )
+        gef_calibration = cast(
+            Mapping[str, GefPopulationCalibration], sweep.data["calibration"]
+        )
+        final = measure_gef_populations(
+            exp,
+            targets=[target],
+            sequences=final_schedules,
+            calibration=gef_calibration,
+            n_shots=options.final_n_shots,
+            shot_interval=options.shot_interval,
+            n_bootstrap=options.final_n_bootstrap,
+            enable_tqdm=options.enable_tqdm,
+            progress_label=f"{reset_name} reset endpoint",
+        )
+
+    fits = {
+        **cast(Mapping[str, Mapping[str, GefPopulationFit]], sweep.data["fits"]),
+        **cast(Mapping[str, Mapping[str, GefPopulationFit]], final.data["fits"]),
+    }
+    grid = [
+        [fits[f"{state}/{index}"][target] for state in prepared_states]
+        for index in range(last + 1)
+    ]
+    populations = np.stack([[fit.population for fit in row] for row in grid])
+    standard_error = np.stack(
+        [[fit.population_standard_error for fit in row] for row in grid]
+    )
+    final_covariance = np.stack([fit.population_covariance for fit in grid[-1]])
+    figure = _population_figure(
+        target,
+        durations,
+        populations,
+        standard_error[-1],
+        reset_name=reset_name,
+        prepared_states=prepared_states,
+    )
+    data: dict[str, object] = {
+        "target": target,
+        "state_order": _STATES,
+        "drive_durations_ns": durations,
+        "populations": populations,
+        "population_standard_error": standard_error,
+        "final_populations": populations[-1],
+        "final_population_standard_error": standard_error[-1],
+        "final_excitation": populations[-1, :, 1:].sum(axis=-1),
+        "final_excitation_standard_error": np.sqrt(
+            np.maximum(0.0, final_covariance[:, 1:, 1:].sum(axis=(1, 2)))
+        ),
+        "calibration": gef_calibration,
+        "reset_parameters": parameters,
+        "measurement_options": {
+            "n_shots": options.n_shots,
+            "calibration_n_shots": options.calibration_n_shots,
+            "final_n_shots": options.final_n_shots,
+            "final_n_bootstrap": options.final_n_bootstrap,
+            "shot_interval_ns": options.shot_interval,
+        },
+    }
+    if prepared_states != _STATES:
+        data["prepared_state_order"] = prepared_states
+
+    bootstrap = None
+    if options.final_n_bootstrap:
+        bootstrap = cast(
+            Mapping[str, Mapping[str, GefPopulationBootstrap]], final.data["bootstrap"]
+        )
+        data["final_bootstrap"] = {
+            state: bootstrap[f"{state}/{last}"][target] for state in prepared_states
+        }
+    if options.measure_reference:
+        reference_fits = [fits[f"{state}/off"][target] for state in prepared_states]
+        off_reference: dict[str, object] = {
+            "populations": np.stack([fit.population for fit in reference_fits]),
+            "population_standard_error": np.stack(
+                [fit.population_standard_error for fit in reference_fits]
+            ),
+        }
+        if bootstrap is not None:
+            off_reference["bootstrap"] = {
+                state: bootstrap[f"{state}/off"][target] for state in prepared_states
+            }
+        data["off_reference"] = off_reference
+    if options.plot:
+        figure.show()
+    return Result(data=data, figure=figure)

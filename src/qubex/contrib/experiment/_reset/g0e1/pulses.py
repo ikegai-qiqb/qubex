@@ -10,7 +10,7 @@ from qxpulse import Blank, FlatTop, PulseArray, PulseChannel, PulseSchedule, Wav
 
 from qubex.backend.quel1 import Quel1BackendController
 from qubex.backend.quel3 import Quel3BackendController
-from qubex.contrib.experiment._reset_support import (
+from qubex.contrib.experiment._reset.support import (
     _grid_duration,
     _prepare_reset_targets,
     _validate_instrument,
@@ -79,6 +79,27 @@ def prepare_g0e1_reset(
     QuEL-1 verifies the dedicated channel and oscillator settings. QuEL-3
     registers the reset alias on the qubit's control port when needed.
     """
+    backend, ge, reset_label = _configured_reset_target(exp, target)
+    parameters = _load_reset_parameters(exp, target, path)
+    pi = _ge_pi_pulse(exp, ge.label)
+    measurement = exp.measurement
+    schedule = _build_reset_schedule(
+        ge.label,
+        reset_label,
+        parameters,
+        pi,
+        measurement.sampling_period,
+        word_length=measurement.constraint_profile.word_length_samples,
+    )
+    schedule.set_frequency(ge.label, ge.frequency)
+    _prepare_reset_target(exp, backend, ge, reset_label, parameters.g0e1_frequency_ghz)
+    return schedule
+
+
+def _configured_reset_target(
+    exp: Experiment, target: str
+) -> tuple[Quel1BackendController | Quel3BackendController, Target, str]:
+    """Resolve an active GE target and its reset label at their configured carriers."""
     backend = exp.backend_controller
     if not isinstance(backend, (Quel1BackendController, Quel3BackendController)):
         raise TypeError("g0e1 reset requires a QuEL-1 family or QuEL-3 backend.")
@@ -96,7 +117,14 @@ def prepare_g0e1_reset(
             f"Remove temporary frequency overrides for {', '.join(sorted(conflicts))} "
             "before preparing g0e1 reset."
         )
+    _frequency_hz(ge.frequency, f"GE frequency for {target}")
+    return backend, ge, reset_label
 
+
+def _load_reset_parameters(
+    exp: Experiment, target: str, path: Path | str | None
+) -> _ResetParameters:
+    """Read and validate the saved reset settings for one qubit."""
     system_id = exp.config_loader.system_id
     source = _reset_calibration_path(system_id, path)
     data = _read_reset_data(source, system_id)
@@ -109,63 +137,68 @@ def prepare_g0e1_reset(
         raise ValueError(
             f"Invalid g0e1 reset settings for {target!r} in {source}: {exc}"
         ) from exc
-    _frequency_hz(ge.frequency, f"GE frequency for {target}")
+    return parameters
 
+
+def _ge_pi_pulse(exp: Experiment, label: str) -> Waveform:
+    """Use a calibrated DRAG or flat-top GE pi pulse."""
     try:
-        pi = exp.get_drag_pi_pulse(ge.label)
+        return exp.get_drag_pi_pulse(label)
     except CalibrationMissingError:
-        pi = exp.get_pi_pulse(ge.label)
-    period = exp.measurement.sampling_period
-    schedule = _build_reset_schedule(ge, reset_label, parameters, pi, period)
+        return exp.get_pi_pulse(label)
 
+
+def _prepare_reset_target(
+    exp: Experiment,
+    backend: Quel1BackendController | Quel3BackendController,
+    ge: Target,
+    reset_label: str,
+    frequency: float,
+) -> None:
+    """Verify the dedicated QuEL-1 channel or deploy the missing QuEL-3 alias."""
     if isinstance(backend, Quel1BackendController):
-        _verify_quel1_targets(
-            exp, backend, ge, reset_label, parameters.g0e1_frequency_ghz
-        )
-        word_length = exp.measurement.constraint_profile.word_length_samples
-        if word_length is not None:
-            samples = schedule.length
-            padding = -samples % word_length
-            if padding:
-                schedule.pad(total_duration=(samples + padding) * period)
-    else:
-        port = ge.channel.port
-        if not isinstance(port.number, int):
-            raise TypeError(f"QuEL-3 GE target {ge.label!r} requires an integer port.")
-        instrument = next(
-            (
-                spec
-                for spec in backend.get_instrument_configuration().instruments
-                if spec.alias == ge.label
-            ),
-            None,
-        )
-        if instrument is None:
-            raise ValueError(
-                f"No deployed GE alias {ge.label!r}. Run configure() first."
-            )
-        _validate_instrument(
-            instrument, f"{port.box_id}:tx_p{port.number:02d}", ge.frequency
-        )
-        _prepare_reset_targets(
-            exp,
-            backend,
-            target,
-            {reset_label: parameters.g0e1_frequency_ghz},
-            control_port=port,
-        )
-    return schedule
+        _verify_quel1_targets(exp, backend, ge, reset_label, frequency)
+        return
+
+    port = ge.channel.port
+    if not isinstance(port.number, int):
+        raise TypeError(f"QuEL-3 GE target {ge.label!r} requires an integer port.")
+    instrument = next(
+        (
+            spec
+            for spec in backend.get_instrument_configuration().instruments
+            if spec.alias == ge.label
+        ),
+        None,
+    )
+    if instrument is None:
+        raise ValueError(f"No deployed GE alias {ge.label!r}. Run configure() first.")
+    _validate_instrument(
+        instrument, f"{port.box_id}:tx_p{port.number:02d}", ge.frequency
+    )
+    _prepare_reset_targets(
+        exp, backend, ge.qubit, {reset_label: frequency}, control_port=port
+    )
 
 
 def _build_reset_schedule(
-    ge: Target,
+    ge_label: str,
     reset_label: str,
     parameters: _ResetParameters,
     pi: Waveform,
     period: float,
+    *,
+    word_length: int | None,
+    drive_duration_ns: float | None = None,
 ) -> PulseSchedule:
-    """Place the GE pi pulse after the saved g0e1 drive and wait."""
-    drive = _grid_duration("drive_duration_ns", parameters.drive_duration_ns, period)
+    """Place the GE pi pulse after the calibrated g0e1 drive and wait."""
+    drive = _grid_duration(
+        "drive_duration_ns",
+        parameters.drive_duration_ns
+        if drive_duration_ns is None
+        else drive_duration_ns,
+        period,
+    )
     ramp = _grid_duration("ramp_duration_ns", parameters.ramp_duration_ns, period)
     wait = _grid_duration("wait_duration_ns", parameters.wait_duration_ns, period)
     if ramp == 0 or drive < 2 * ramp:
@@ -179,7 +212,7 @@ def _build_reset_schedule(
 
     channels = [
         PulseChannel(label, sequence=PulseArray(sampling_period=period))
-        for label in (reset_label, ge.label)
+        for label in (reset_label, ge_label)
     ]
     with PulseSchedule(channels) as schedule:
         schedule.add(
@@ -194,9 +227,13 @@ def _build_reset_schedule(
         if wait:
             schedule.add(reset_label, Blank(wait, sampling_period=period))
         schedule.barrier()
-        schedule.add(ge.label, pi)
+        schedule.add(ge_label, pi)
         schedule.set_frequency(reset_label, parameters.g0e1_frequency_ghz)
-        schedule.set_frequency(ge.label, ge.frequency)
+    if word_length is not None:
+        samples = schedule.length
+        padding = -samples % word_length
+        if padding:
+            schedule.pad(total_duration=(samples + padding) * period)
     return schedule
 
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 
+from qxpulse import PulseSchedule
+
 from qubex.backend.quel3 import Quel3BackendController
 from qubex.backend.quel3.models import InstrumentSpec
 from qubex.experiment import Experiment
@@ -109,3 +111,12 @@ def _grid_duration(name: str, duration: float, sampling_period: float) -> float:
     raise ValueError(
         f"{name} must be a multiple of the sampling period ({sampling_period:g} ns)."
     )
+
+
+def _append_reset(preparation: PulseSchedule, reset: PulseSchedule) -> PulseSchedule:
+    """Place the reset after preparation and preserve the reset-tone carriers."""
+    with preparation.copy() as schedule:
+        schedule.barrier()
+        schedule.call(reset)
+        schedule.set_frequencies(reset.get_frequencies())
+    return schedule

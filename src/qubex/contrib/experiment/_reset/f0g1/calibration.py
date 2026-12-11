@@ -21,7 +21,8 @@ import yaml
 from numpy.typing import ArrayLike, NDArray
 from qxpulse.waveform import floor_to_sampling_period
 
-from qubex.contrib.experiment._reset_support import (
+from qubex.contrib.experiment._reset.support import (
+    _append_reset,
     _grid_duration,
     _prepare_reset_targets,
     _validate_instrument,
@@ -49,7 +50,6 @@ from ._calibration_analysis import (
     _UnresolvedCalibration,
 )
 from .pulses import (
-    _append_reset,
     _build_drive_block,
     _configured_backend,
     _preparations,

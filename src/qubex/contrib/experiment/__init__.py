@@ -34,7 +34,7 @@ from .f0g1_reset import (
     prepare_f0g1_pair_reset,
     prepare_f0g1_reset,
 )
-from .g0e1_reset import prepare_g0e1_reset
+from .g0e1_reset import evaluate_g0e1_reset, prepare_g0e1_reset
 from .gef_population_estimation import (
     GefPopulationCalibration,
     GefPopulationFit,
@@ -183,6 +183,7 @@ __all__ = [
     "estimate_qubit_frequency_from_chevron_adaptive",
     "evaluate_f0g1_pair_reset",
     "evaluate_f0g1_reset",
+    "evaluate_g0e1_reset",
     "fh_ramsey_experiment",
     "filtered_ckp_experiment",
     "fit_gef_population",

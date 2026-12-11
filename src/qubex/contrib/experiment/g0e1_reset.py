@@ -1,15 +1,17 @@
-"""Public functions for configuring and preparing g0e1 reset."""
+"""Public functions for configuring, preparing, and evaluating g0e1 reset."""
 
-from ._g0e1_reset.configuration import (
+from ._reset.g0e1.configuration import (
     G0E1PortConfiguration,
     configure_g0e1_reset,
     restore_g0e1_configuration,
 )
-from ._g0e1_reset.pulses import prepare_g0e1_reset
+from ._reset.g0e1.evaluation import evaluate_g0e1_reset
+from ._reset.g0e1.pulses import prepare_g0e1_reset
 
 __all__ = [
     "G0E1PortConfiguration",
     "configure_g0e1_reset",
+    "evaluate_g0e1_reset",
     "prepare_g0e1_reset",
     "restore_g0e1_configuration",
 ]

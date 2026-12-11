@@ -5,15 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import yaml
 from qxpulse import Arbitrary, PulseSchedule, Rect
 from rich.prompt import Confirm
 
 from qubex import Experiment
+from qubex.backend.quel1 import Quel1BackendExecutionResult
 from qubex.backend.quel1.quel1_execution_payload import Quel1ExecutionPayload
 from qubex.contrib.experiment.g0e1_reset import (
     configure_g0e1_reset,
+    evaluate_g0e1_reset,
     prepare_g0e1_reset,
     restore_g0e1_configuration,
 )
@@ -480,6 +483,75 @@ def test_prepare_quel1_uses_dedicated_layout_and_aligns_reset(
     )
     assert isinstance(request.payload, Quel1ExecutionPayload)
     assert request.payload.resource_map[alias][0]["target"]["frequency"] == frequency
+    assert backend.get_resource_map([alias])[alias][0]["target"]["frequency"] == center
+    push.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("qubit", "center", "reset_channel"), [("Q00", 8.96, 2), ("Q04", 5.475, 1)]
+)
+def test_evaluation_builds_quel1_requests_with_shared_ge_ef_channel(
+    experiment, monkeypatch, save_reset_settings, qubit, center, reset_channel
+):
+    """Compile GEF analyzer shots while applying the saved g0e1 frequency in QuEL-1."""
+    push = _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(
+        experiment, qubit, frequencies_ghz={qubit: center}, confirm=False
+    )
+    monkeypatch.setattr(
+        experiment.pulse,
+        "get_drag_pi_pulse",
+        lambda _, **kwargs: Rect(duration=10, amplitude=0.3, sampling_period=2),
+    )
+    backend = experiment.backend_controller
+    readout = experiment.ctx.resolve_read_label(qubit)
+    experiment.experiment_system.control_params.readout_amplitude[readout] = 0.2
+    alias = f"{qubit}-g0e1"
+    frequency = center + 0.01
+    shot_counts = []
+    states = "ggefef" + "gfeegf" * 2 + "gfe" * 2
+    rng = np.random.default_rng(44)
+    iq = {
+        state: iq_center + 0.1 * (rng.normal(size=16) + 1j * rng.normal(size=16))
+        for state, iq_center in zip("gef", (-2, 1j, 2), strict=True)
+    }
+
+    async def execute(*, request, **_):
+        assert isinstance(request.payload, Quel1ExecutionPayload)
+        payload = request.payload
+        index = len(shot_counts)
+        shot_counts.append(payload.repeats)
+        resources = payload.resource_map
+        if index < 12:
+            assert alias not in resources
+        else:
+            assert resources[qubit][0]["channel_number"] == 0
+            assert resources[f"{qubit}-ef"][0]["channel_number"] == 0
+            assert resources[alias][0]["channel_number"] == reset_channel
+            assert resources[alias][0]["target"]["frequency"] == frequency
+        raw = np.resize(iq[states[index]], payload.repeats) * 2**32
+        return Quel1BackendExecutionResult(
+            status={}, data={readout: [np.zeros_like(raw), raw]}, config={}
+        )
+
+    monkeypatch.setattr(backend, "execute_async", execute)
+    with experiment.use_reset("required"):
+        result = evaluate_g0e1_reset(
+            experiment,
+            qubit,
+            path=save_reset_settings(qubit, g0e1_frequency_ghz=frequency),
+            max_drive_duration_ns=12,
+            n_shots=16,
+            calibration_n_shots=16,
+            enable_tqdm=False,
+            plot=False,
+        )
+
+    assert shot_counts == [16] * 18 + [64] * 6
+    np.testing.assert_array_equal(result.data["drive_durations_ns"], [0, 8, 12])
+    np.testing.assert_allclose(
+        result.data["final_populations"], [[1, 0, 0]] * 2, atol=1e-6
+    )
     assert backend.get_resource_map([alias])[alias][0]["target"]["frequency"] == center
     push.assert_called_once()
 

@@ -21,7 +21,7 @@ from qxpulse import Blank, FlatTop, PulseArray, PulseChannel, PulseSchedule
 from typing_extensions import Self
 
 from qubex.backend.quel3 import Quel3BackendController
-from qubex.contrib.experiment._reset_support import (
+from qubex.contrib.experiment._reset.support import (
     _grid_duration,
     _prepare_reset_targets,
 )
@@ -258,15 +258,6 @@ def _preparations(exp: Experiment, target: str) -> dict[str, PulseSchedule]:
     with excited.copy() as second_excited:
         second_excited.add(ef, exp.pulse.x180(ef))
     return {"g": ground, "e": excited, "f": second_excited}
-
-
-def _append_reset(preparation: PulseSchedule, reset: PulseSchedule) -> PulseSchedule:
-    """Place the reset after preparation and preserve the reset-tone carriers."""
-    with preparation.copy() as schedule:
-        schedule.barrier()
-        schedule.call(reset)
-        schedule.set_frequencies(reset.get_frequencies())
-    return schedule
 
 
 def prepare_f0g1_reset(

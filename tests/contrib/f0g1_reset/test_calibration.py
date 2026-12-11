@@ -15,8 +15,8 @@ from qxpulse import Arbitrary, Waveform
 from qubex import contrib
 from qubex.backend.quel3 import Quel3BackendController
 from qubex.backend.quel3.models import InstrumentConfiguration, InstrumentSpec
-from qubex.contrib.experiment._f0g1_reset import calibration as module
-from qubex.contrib.experiment._f0g1_reset._calibration_analysis import (
+from qubex.contrib.experiment._reset.f0g1 import calibration as module
+from qubex.contrib.experiment._reset.f0g1._calibration_analysis import (
     _gaussian_center,
     _Sweep,
     _UnresolvedCalibration,
