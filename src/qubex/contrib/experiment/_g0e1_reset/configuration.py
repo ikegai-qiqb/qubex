@@ -7,7 +7,7 @@ import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 from rich.prompt import Confirm
@@ -127,11 +127,7 @@ def configure_g0e1_reset(
     if set(overrides) - set(labels):
         raise ValueError("g0e1 frequency overrides must refer to selected targets.")
     system_id = exp.config_loader.system_id
-    calibration_path = (
-        Path(path)
-        if path is not None
-        else Path(CALIBRATION_DIR) / system_id / "g0e1_reset.yaml"
-    )
+    calibration_path = _reset_calibration_path(system_id, path)
     saved = _saved_frequencies(
         calibration_path, system_id, set(labels) - overrides.keys()
     )
@@ -282,16 +278,17 @@ def _apply_configuration(
     set_sampling_period(exp.measurement.sampling_period)
 
 
-def _saved_frequencies(
-    path: Path, system_id: str, labels: set[str]
-) -> dict[str, float]:
-    """Read the portion of the reset calibration needed for port planning."""
-    if not labels:
-        return {}
+def _reset_calibration_path(system_id: str, path: Path | str | None) -> Path:
+    """Resolve the local g0e1 calibration path."""
+    if path is not None:
+        return Path(path)
+    return Path(CALIBRATION_DIR) / system_id / "g0e1_reset.yaml"
+
+
+def _read_reset_data(path: Path, system_id: str) -> dict[str, object]:
+    """Read the target entries from a versioned g0e1 calibration file."""
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
     except yaml.YAMLError as exc:
         raise ValueError(f"Invalid g0e1 reset calibration in {path}: {exc}") from exc
     if (
@@ -302,9 +299,22 @@ def _saved_frequencies(
         or not isinstance(document.get("data"), dict)
     ):
         raise ValueError(f"Invalid version or system ID in g0e1 calibration {path}.")
+    return document["data"]
+
+
+def _saved_frequencies(
+    path: Path, system_id: str, labels: set[str]
+) -> dict[str, float]:
+    """Read the portion of the reset calibration needed for port planning."""
+    if not labels:
+        return {}
+    try:
+        data = _read_reset_data(path, system_id)
+    except FileNotFoundError:
+        return {}
     result: dict[str, float] = {}
-    for label in sorted(labels.intersection(document["data"])):
-        entry = document["data"][label]
+    for label in sorted(labels.intersection(data)):
+        entry = data[label]
         frequency = entry.get("g0e1_frequency_ghz") if isinstance(entry, dict) else None
         if isinstance(frequency, bool) or not isinstance(frequency, (int, float)):
             raise TypeError(f"Invalid g0e1 frequency for {label} in {path}.")
@@ -627,18 +637,30 @@ def _verify_port_settings(
     dumps = {box: backend.dump_box(box) for box in {p.box_id for p in ports.values()}}
     for label, port in ports.items():
         actual = dumps[port.box_id].get("ports", {}).get(port.number, {})
-        channels = actual.get("channels", {})
-        if (
-            actual.get("lo_freq") != port.lo_freq
-            or actual.get("cnco_freq") != port.cnco_freq
-            or (port.sideband is not None and actual.get("sideband") != port.sideband)
-            or channels.keys() != {channel.number for channel in port.channels}
-            or any(
-                channels[channel.number].get("fnco_freq") != channel.fnco_freq
-                for channel in port.channels
-            )
-        ):
-            raise RuntimeError(
-                f"g0e1 readback mismatch for {label} ({port.box_id}:{port.number}). "
-                "Check the port settings and reconfigure before running pulses."
-            )
+        _validate_port_readback(label, port, actual)
+
+
+def _validate_port_readback(
+    label: str, port: GenPort, actual: Mapping[str, Any]
+) -> None:
+    """Require the readback to match the control port's output settings."""
+    channels = actual.get("channels")
+    if (
+        actual.get("lo_freq") != port.lo_freq
+        or actual.get("cnco_freq") != port.cnco_freq
+        or (port.sideband is not None and actual.get("sideband") != port.sideband)
+        or (
+            port.rfswitch is not None
+            and actual.get("rfswitch", port.rfswitch) != port.rfswitch
+        )
+        or not isinstance(channels, Mapping)
+        or channels.keys() != {channel.number for channel in port.channels}
+        or any(
+            channels[channel.number].get("fnco_freq") != channel.fnco_freq
+            for channel in port.channels
+        )
+    ):
+        raise RuntimeError(
+            f"g0e1 readback mismatch for {label} ({port.box_id}:{port.number}). "
+            "Reapply the intended configuration before using this control port."
+        )

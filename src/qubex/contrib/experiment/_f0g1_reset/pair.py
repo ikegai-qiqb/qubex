@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 from plotly.subplots import make_subplots
 from qxpulse import CrossResonance, PulseSchedule, VirtualZ
 
+from qubex.contrib.experiment._reset_support import _grid_duration
 from qubex.contrib.experiment.gef_population_estimation import (
     _DEFAULT_CALIBRATION_N_SHOTS,
     _DEFAULT_N_SHOTS,
@@ -27,7 +28,6 @@ from qubex.experiment.models.result import Result
 
 from .pulses import (
     _append_reset,
-    _grid_duration,
     _preparations,
     _validate_diagnostic_carriers,
     prepare_f0g1_reset,

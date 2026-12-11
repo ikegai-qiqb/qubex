@@ -7,14 +7,20 @@ from unittest.mock import Mock
 
 import pytest
 import yaml
-from qxpulse import Arbitrary, PulseSchedule
+from qxpulse import Arbitrary, PulseSchedule, Rect
 from rich.prompt import Confirm
 
 from qubex import Experiment
+from qubex.backend.quel1.quel1_execution_payload import Quel1ExecutionPayload
 from qubex.contrib.experiment.g0e1_reset import (
     configure_g0e1_reset,
+    prepare_g0e1_reset,
     restore_g0e1_configuration,
 )
+from qubex.measurement.adapters.quel1_backend_adapter import (
+    Quel1MeasurementBackendAdapter,
+)
+from qubex.measurement.models.measurement_config import MeasurementConfig
 from qubex.system import SystemManager, TargetType
 from qubex.system.control_system import GenPort
 
@@ -100,6 +106,7 @@ def _hardware(exp: Experiment, monkeypatch: pytest.MonkeyPatch) -> Mock:
                     "lo_freq": p.lo_freq,
                     "sideband": p.sideband,
                     "cnco_freq": p.cnco_freq,
+                    "rfswitch": p.rfswitch,
                     "channels": {
                         c.number: {"fnco_freq": c.fnco_freq} for c in p.channels
                     },
@@ -112,6 +119,11 @@ def _hardware(exp: Experiment, monkeypatch: pytest.MonkeyPatch) -> Mock:
     push = Mock()
     monkeypatch.setattr(exp.system_manager, "push", push)
     monkeypatch.setattr(exp.backend_controller, "dump_box", dump)
+    monkeypatch.setattr(
+        exp.backend_controller,
+        "dump_port",
+        lambda box_name, port_number: dump(box_name)["ports"][port_number],
+    )
     return push
 
 
@@ -364,19 +376,20 @@ def test_configuration_checks_hardware_readback(experiment, monkeypatch):
         configure_g0e1_reset(experiment, "Q00", confirm=False)
 
 
-def test_configuration_checks_the_sideband_readback(experiment, monkeypatch):
-    """Matching oscillator values are insufficient when the mixer sideband is wrong."""
+@pytest.mark.parametrize(("field", "value"), [("sideband", "U"), ("rfswitch", "block")])
+def test_configuration_checks_mixer_readback(experiment, monkeypatch, field, value):
+    """A mismatched mixer setting is detected even with matching oscillators."""
     _hardware(experiment, monkeypatch)
     backend = experiment.backend_controller
     dump_box = backend.dump_box
 
-    def wrong_sideband(box_id):
+    def wrong_setting(box_id):
         settings = dump_box(box_id)
         if box_id == "A":
-            settings["ports"][2]["sideband"] = "U"
+            settings["ports"][2][field] = value
         return settings
 
-    monkeypatch.setattr(backend, "dump_box", wrong_sideband)
+    monkeypatch.setattr(backend, "dump_box", wrong_setting)
     with pytest.raises(RuntimeError, match="g0e1 readback mismatch for Q00"):
         configure_g0e1_reset(experiment, "Q00", confirm=False)
 
@@ -413,3 +426,109 @@ def test_ge_and_ef_can_use_the_full_awg_band(experiment, monkeypatch):
     ge, ef = (experiment.targets[label] for label in ("Q00", "Q00-ef"))
     assert ge.channel is ef.channel
     assert 0.2 < max(abs(t.frequency - t.fine_frequency) for t in (ge, ef)) <= 0.25
+
+
+@pytest.mark.parametrize(("qubit", "center"), [("Q00", 8.96), ("Q04", 5.475)])
+def test_prepare_quel1_uses_dedicated_layout_and_aligns_reset(
+    experiment, monkeypatch, save_reset_settings, qubit, center
+):
+    """A saved carrier uses the configured channel and preserves word alignment."""
+    push = _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(
+        experiment, qubit, frequencies_ghz={qubit: center}, confirm=False
+    )
+    monkeypatch.setattr(
+        experiment,
+        "get_pi_pulse",
+        lambda _: Rect(duration=10, amplitude=0.3, sampling_period=2.0),
+    )
+    frequency = center + 0.01
+    path = save_reset_settings(qubit, g0e1_frequency_ghz=frequency)
+
+    reset = prepare_g0e1_reset(experiment, qubit, path=path)
+
+    assert reset.duration == 40
+    assert reset.get_frequency(f"{qubit}-g0e1") == frequency
+    assert reset.get_frequency(qubit) == experiment.targets[qubit].frequency
+    assert reset.get_pulse_ranges([qubit])[qubit] == [range(13, 18)]
+    experiment.register_reset_schedule(qubit, reset)
+
+    alias = f"{qubit}-g0e1"
+    with PulseSchedule() as body:
+        body.add(qubit, Rect(duration=8, amplitude=0.2, sampling_period=2))
+    schedule = experiment.measurement.build_measurement_schedule(
+        body,
+        shot_prefix=reset,
+        final_measurement=True,
+        readout_amplification=False,
+        readout_amplitudes={qubit: 0.2},
+        readout_duration=128,
+    )
+    backend = experiment.backend_controller
+    adapter = Quel1MeasurementBackendAdapter(
+        backend_controller=backend, experiment_system=experiment.experiment_system
+    )
+    request = adapter.build_execution_request(
+        schedule=schedule,
+        config=MeasurementConfig(
+            n_shots=1,
+            shot_interval=128,
+            shot_averaging=True,
+            time_integration=True,
+            state_classification=False,
+        ),
+    )
+    assert isinstance(request.payload, Quel1ExecutionPayload)
+    assert request.payload.resource_map[alias][0]["target"]["frequency"] == frequency
+    assert backend.get_resource_map([alias])[alias][0]["target"]["frequency"] == center
+    push.assert_called_once()
+
+
+def test_prepare_quel1_requires_dedicated_configuration(
+    experiment, monkeypatch, save_reset_settings
+):
+    """Ordinary configure leaves no reset channel for the preparation API."""
+    monkeypatch.setattr(
+        experiment,
+        "get_pi_pulse",
+        lambda _: Rect(duration=10, amplitude=0.3, sampling_period=2.0),
+    )
+    path = save_reset_settings("Q00", g0e1_frequency_ghz=8.96)
+
+    with pytest.raises(ValueError, match="configure_g0e1_reset"):
+        prepare_g0e1_reset(experiment, "Q00", path=path)
+
+
+def test_prepare_quel1_detects_stale_port_settings(
+    experiment, monkeypatch, save_reset_settings
+):
+    """A logical reset alias cannot substitute for matching hardware readback."""
+    _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(experiment, "Q00", confirm=False)
+    monkeypatch.setattr(experiment.backend_controller, "dump_port", lambda *_: {})
+    monkeypatch.setattr(
+        experiment,
+        "get_pi_pulse",
+        lambda _: Rect(duration=10, amplitude=0.3, sampling_period=2.0),
+    )
+    path = save_reset_settings("Q00", g0e1_frequency_ghz=8.96)
+
+    with pytest.raises(RuntimeError, match="readback mismatch"):
+        prepare_g0e1_reset(experiment, "Q00", path=path)
+
+
+def test_prepare_quel1_rejects_carrier_outside_configured_band(
+    experiment, monkeypatch, save_reset_settings
+):
+    """A far-out saved reset carrier requires reconfiguration of the oscillators."""
+    _hardware(experiment, monkeypatch)
+    configure_g0e1_reset(experiment, "Q00", confirm=False)
+    monkeypatch.setattr(
+        experiment,
+        "get_pi_pulse",
+        lambda _: Rect(duration=10, amplitude=0.3, sampling_period=2.0),
+    )
+    path = save_reset_settings("Q00", g0e1_frequency_ghz=10.0)
+
+    with pytest.raises(ValueError, match="configure_g0e1_reset"):
+        prepare_g0e1_reset(experiment, "Q00", path=path)

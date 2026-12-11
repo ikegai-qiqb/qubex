@@ -34,6 +34,7 @@ from .f0g1_reset import (
     prepare_f0g1_pair_reset,
     prepare_f0g1_reset,
 )
+from .g0e1_reset import prepare_g0e1_reset
 from .gef_population_estimation import (
     GefPopulationCalibration,
     GefPopulationFit,
@@ -221,6 +222,7 @@ __all__ = [
     "plot_cpmg_results",
     "prepare_f0g1_pair_reset",
     "prepare_f0g1_reset",
+    "prepare_g0e1_reset",
     "purity_benchmarking",
     "purity_sequence_1q",
     "purity_sequence_2q",
